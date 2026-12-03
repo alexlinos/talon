@@ -4,6 +4,7 @@ import path from 'path';
 
 import {
   createTask,
+  getSessionRows,
   getTaskById,
   getTasksForGroup,
   updateTask,
@@ -23,6 +24,51 @@ import { WEBHOOK_JID } from './webhook.js';
 import { Channel, RegisteredGroup } from '../types.js';
 
 const COPILOT_JID = process.env.COPILOT_JID || 'http:copilot';
+// Investigations run on their own lane: same group folder (same CLAUDE.md,
+// prompts and mounts) but a separate session that is never resumed and never
+// persisted. Keeps raw SIEM documents out of the analyst chat context, and
+// keeps one alert's findings from leaking into the next investigation.
+const COPILOT_INVESTIGATE_JID = `${COPILOT_JID}:investigate`;
+// Prefix for per-analyst chat lanes. Each signed-in CoPilot user gets their own
+// conversation: separate session, separate queue slot, separate SSE writer.
+// Without this, two analysts chatting at once are batched into a single prompt
+// and a single turn, and each can receive the other's reply.
+const COPILOT_USER_JID_PREFIX = `${COPILOT_JID}:u:`;
+// Session/IPC key prefix for a per-user lane. Kept next to the JID prefix so
+// the two can't drift — GET /status maps one back to the other.
+const USER_SESSION_KEY_PREFIX = 'copilot-u-';
+// A request that names no user falls back to the base lane, so callers written
+// before per-user lanes keep working (and keep their existing conversation).
+const ANON_LANE_JID = COPILOT_JID;
+// Lanes are dropped after this long without traffic: they accumulate as staff
+// come and go, and each one pins an abandoned transcript on disk.
+const USER_LANE_IDLE_MS =
+  Math.max(1, parseInt(process.env.SESSION_IDLE_HOURS || '24', 10) || 24) *
+  60 *
+  60 *
+  1000;
+const LANE_SWEEP_INTERVAL_MS = 15 * 60 * 1000;
+
+/**
+ * Reduce a CoPilot user id to something safe to embed in a JID, a session key
+ * and a filesystem path. Anything unrecognised collapses to the anonymous
+ * lane rather than being silently mangled into a neighbouring user's key.
+ */
+export function normalizeUserId(raw: unknown): string | null {
+  if (typeof raw !== 'string' && typeof raw !== 'number') return null;
+  const cleaned = String(raw)
+    .trim()
+    .replace(/[^A-Za-z0-9_-]/g, '')
+    // Bounded so `copilot-u-<id>` still satisfies the 64-character group
+    // folder pattern the session and IPC path resolvers enforce.
+    .slice(0, 48);
+  return cleaned.length > 0 ? cleaned : null;
+}
+
+/** JID of the lane owned by a CoPilot user id. */
+export function laneJidForUser(userId: string): string {
+  return `${COPILOT_USER_JID_PREFIX}${userId}`;
+}
 const COPILOT_GROUP_FOLDER = process.env.COPILOT_GROUP_FOLDER || 'copilot';
 const COPILOT_HTTP_PORT = parseInt(process.env.COPILOT_HTTP_PORT || '3100', 10);
 const HTTP_API_KEY = readEnvFile(['HTTP_API_KEY']).HTTP_API_KEY || '';
@@ -49,9 +95,19 @@ export class HttpChannel implements Channel {
   private startedAt = Date.now();
   private activeInvestigations = 0;
 
-  // FIFO queue: each POST /message enqueues a writer; setTyping(true) dequeues it
-  private pendingQueue: SseWriter[] = [];
-  private currentWriter: SseWriter | null = null;
+  // Template the per-user lanes are cloned from — captured at connect() so the
+  // mount set and container config stay identical across every lane.
+  private baseGroup: RegisteredGroup | null = null;
+  // Last inbound message per user lane, for the idle sweep.
+  private laneLastSeen = new Map<string, number>();
+  private sweepTimer: NodeJS.Timeout | null = null;
+
+  // SSE writers are tracked per lane. A single global FIFO cannot correlate a
+  // response with the request that produced it: concurrent callers, or an
+  // investigation firing while an analyst has the chat open, would have their
+  // output written to whichever writer happened to be current.
+  private pending = new Map<string, SseWriter[]>();
+  private active = new Map<string, SseWriter>();
 
   constructor(opts: ChannelOpts) {
     this.opts = opts;
@@ -386,6 +442,89 @@ entire final reply <internal>done</internal>, or the report arrives twice.`,
     );
   }
 
+  /**
+   * Register a lane: its group entry AND its chat row, always together.
+   *
+   * `messages.chat_jid` is a foreign key into `chats(jid)`, and foreign keys
+   * are enforced. A lane registered as a group but missing its chat row
+   * cannot store an inbound message — `storeMessage` throws inside the
+   * request handler, before a response is written, so the caller sees the
+   * connection close rather than an error. Keeping both writes in one place
+   * is what stops the two from drifting apart again.
+   *
+   * isGroup=false keeps these out of the main group's activatable-group list.
+   */
+  private registerLane(jid: string, group: RegisteredGroup): void {
+    this.opts.registerGroup?.(jid, group);
+    this.opts.onChatMetadata(
+      jid,
+      new Date().toISOString(),
+      group.name,
+      'http',
+      false,
+    );
+  }
+
+  /**
+   * Resolve the lane for an inbound chat message, registering it on first use.
+   *
+   * Lanes are cloned from the base group, so they share the folder — same
+   * CLAUDE.md, prompts and mounts — and differ only in identity: their own
+   * session, IPC namespace, queue slot and SSE writer.
+   */
+  private ensureUserLane(userId: string | null, userName?: string): string {
+    if (!userId) return ANON_LANE_JID;
+
+    const jid = laneJidForUser(userId);
+    this.laneLastSeen.set(jid, Date.now());
+
+    if (this.opts.registeredGroups()[jid]) return jid;
+    if (!this.baseGroup) {
+      // connect() hasn't run — nothing to clone from. Fall back rather than
+      // registering a half-built lane with no mounts.
+      logger.warn({ jid }, 'HTTP channel: no base group, using anon lane');
+      return ANON_LANE_JID;
+    }
+
+    const label = (userName ?? '').trim().slice(0, 64) || userId;
+    this.registerLane(jid, {
+      ...this.baseGroup,
+      name: `CoPilot — ${label}`,
+      sessionKey: `${USER_SESSION_KEY_PREFIX}${userId}`,
+      ipcKey: `${USER_SESSION_KEY_PREFIX}${userId}`,
+      trustedSessionCommands: true,
+    });
+    logger.info({ jid, userId }, 'HTTP channel: registered user lane');
+    return jid;
+  }
+
+  /** Every registered per-user lane JID. */
+  private userLaneJids(): string[] {
+    return Object.keys(this.opts.registeredGroups()).filter((jid) =>
+      jid.startsWith(COPILOT_USER_JID_PREFIX),
+    );
+  }
+
+  /**
+   * Drop lanes with no recent traffic, releasing their stored session and the
+   * transcript it pins. A lane with an open SSE stream is never swept.
+   */
+  private sweepIdleLanes(): void {
+    const cutoff = Date.now() - USER_LANE_IDLE_MS;
+    for (const jid of this.userLaneJids()) {
+      const lastSeen = this.laneLastSeen.get(jid) ?? 0;
+      if (lastSeen > cutoff) continue;
+      if (this.active.has(jid) || (this.pending.get(jid)?.length ?? 0) > 0) {
+        continue;
+      }
+      this.opts.clearSession?.(jid);
+      this.opts.unregisterGroup?.(jid);
+      this.laneLastSeen.delete(jid);
+      this.pending.delete(jid);
+      logger.info({ jid }, 'HTTP channel: swept idle user lane');
+    }
+  }
+
   async connect(): Promise<void> {
     if (!HTTP_API_KEY) {
       throw new Error(
@@ -458,20 +597,34 @@ entire final reply <internal>done</internal>, or the report arrives twice.`,
         ],
       },
     };
-    this.opts.registerGroup?.(COPILOT_JID, group);
+    // Chat lane. trustedSessionCommands is safe here because every request to
+    // this server is rejected without HTTP_API_KEY (see the auth check below)
+    // and CoPilot's own route is scope-checked — a stronger guarantee than the
+    // is_from_me flag this would otherwise require.
+    this.baseGroup = { ...group, trustedSessionCommands: true };
+    this.registerLane(COPILOT_JID, this.baseGroup);
     // Scheduled tasks run as WEBHOOK_JID. Same group object, so they get the
     // same mounts.
     this.opts.registerGroup?.(WEBHOOK_JID, group);
+
+    // Investigation lane: same folder and mounts, separate ephemeral session.
+    // No trustedSessionCommands — nothing types slash commands at it.
+    this.registerLane(COPILOT_INVESTIGATE_JID, {
+      ...group,
+      name: 'CoPilot Investigations',
+      sessionKey: 'copilot-investigate',
+      ipcKey: 'copilot-investigate',
+      ephemeralSession: true,
+    });
+
     this.seedAlertDigestTask();
     this.seedThreatHuntTask();
-
-    this.opts.onChatMetadata(
-      COPILOT_JID,
-      new Date().toISOString(),
-      'CoPilot',
-      'http',
-      false,
+    this.sweepTimer = setInterval(
+      () => this.sweepIdleLanes(),
+      LANE_SWEEP_INTERVAL_MS,
     );
+    // Don't hold the process open just to run the sweep.
+    this.sweepTimer.unref?.();
 
     this.server = http.createServer((req, res) => {
       if (req.method === 'GET' && req.url === '/health') {
@@ -493,13 +646,30 @@ entire final reply <internal>done</internal>, or the report arrives twice.`,
       if (req.method === 'GET' && req.url === '/status') {
         const tasks = getTasksForGroup(COPILOT_GROUP_FOLDER);
         const uptime = Math.floor((Date.now() - this.startedAt) / 1000);
+        // Lane context sizes, so CoPilot can show a session growing before it
+        // starts costing minutes per reply. The investigation lane is
+        // ephemeral and so never appears here — it has nothing stored.
+        const laneSessions = getSessionRows()
+          .filter((row) => row.group_folder.startsWith(COPILOT_GROUP_FOLDER))
+          .map((row) => ({
+            lane: row.group_folder,
+            // Named explicitly so callers don't have to parse the key format
+            // to find their own lane. null for the shared/anon lane.
+            user_id: row.group_folder.startsWith(USER_SESSION_KEY_PREFIX)
+              ? row.group_folder.slice(USER_SESSION_KEY_PREFIX.length)
+              : null,
+            session_id: row.session_id,
+            input_tokens: row.input_tokens,
+            updated_at: row.updated_at,
+          }));
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(
           JSON.stringify({
             status: 'ok',
             uptime_seconds: uptime,
             active_investigations: this.activeInvestigations,
-            pending_queue_depth: this.pendingQueue.length,
+            pending_queue_depth: (this.pending.get(COPILOT_JID) ?? []).length,
+            sessions: laneSessions,
             scheduled_tasks: tasks.map((t) => ({
               id: t.id,
               status: t.status,
@@ -510,6 +680,63 @@ entire final reply <internal>done</internal>, or the report arrives twice.`,
             })),
           }),
         );
+        return;
+      }
+
+      if (req.method === 'POST' && req.url === '/session/reset') {
+        let body = '';
+        req.on('data', (chunk) => {
+          body += chunk;
+        });
+        req.on('end', () => {
+          let parsed: { scope?: string; user_id?: string | number } = {};
+          if (body.trim()) {
+            try {
+              parsed = JSON.parse(body);
+            } catch {
+              res.writeHead(400, { 'Content-Type': 'application/json' });
+              res.end(JSON.stringify({ error: 'Invalid JSON' }));
+              return;
+            }
+          }
+
+          const scope = parsed.scope || 'chat';
+          const userId = normalizeUserId(parsed.user_id);
+
+          // 'chat' resets the caller's own lane. That is the important
+          // property: an analyst clearing their conversation must not clear
+          // a colleague's. Without a user_id it falls back to the shared
+          // anonymous lane, which is the one such a caller is using anyway.
+          const targets: string[] =
+            scope === 'all'
+              ? [COPILOT_JID, COPILOT_INVESTIGATE_JID, ...this.userLaneJids()]
+              : scope === 'investigate'
+                ? [COPILOT_INVESTIGATE_JID]
+                : scope === 'chat'
+                  ? [userId ? laneJidForUser(userId) : ANON_LANE_JID]
+                  : [];
+
+          if (targets.length === 0) {
+            res.writeHead(400, { 'Content-Type': 'application/json' });
+            res.end(
+              JSON.stringify({
+                error: "scope must be one of 'chat', 'investigate', 'all'",
+              }),
+            );
+            return;
+          }
+
+          const cleared = targets.filter(
+            (jid) => this.opts.clearSession?.(jid) === true,
+          );
+          logger.info(
+            { scope, userId, cleared },
+            'HTTP channel: session reset',
+          );
+
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ cleared: cleared.length, lanes: cleared }));
+        });
         return;
       }
 
@@ -626,9 +853,9 @@ ${stepOverrideInstruction}4. Write back to CoPilot — call these three tools in
 5. Write the eval JSON to /workspace/group/evals/${alert_id}-${jobId}.json as instructed in CLAUDE.md Step 6.
 6. Send the full investigation report via send_message.`;
 
-          this.opts.onMessage(COPILOT_JID, {
+          this.opts.onMessage(COPILOT_INVESTIGATE_JID, {
             id: `investigate-${jobId}`,
-            chat_jid: COPILOT_JID,
+            chat_jid: COPILOT_INVESTIGATE_JID,
             sender: 'copilot-webhook',
             sender_name: 'CoPilot',
             content: prompt,
@@ -937,7 +1164,12 @@ ${stepOverrideInstruction}4. Write back to CoPilot — call these three tools in
           body += chunk;
         });
         req.on('end', () => {
-          let parsed: { message?: string; sender?: string } = {};
+          let parsed: {
+            message?: string;
+            sender?: string;
+            user_id?: string | number;
+            user_name?: string;
+          } = {};
           try {
             parsed = JSON.parse(body);
           } catch {
@@ -954,6 +1186,12 @@ ${stepOverrideInstruction}4. Write back to CoPilot — call these three tools in
           }
 
           const senderName = parsed.sender || 'copilot';
+          // Resolve the caller's lane before opening the stream, so the writer
+          // is queued against the same JID the reply will be written to.
+          const laneJid = this.ensureUserLane(
+            normalizeUserId(parsed.user_id),
+            parsed.user_name,
+          );
 
           // Start SSE response
           res.writeHead(200, {
@@ -968,7 +1206,9 @@ ${stepOverrideInstruction}4. Write back to CoPilot — call these three tools in
           // req.on('close') fires when the POST body is consumed (almost immediately).
           new Promise<void>((resolve) => {
             const writer: SseWriter = { res, resolve };
-            this.pendingQueue.push(writer);
+            const queue = this.pending.get(laneJid) ?? [];
+            queue.push(writer);
+            this.pending.set(laneJid, queue);
 
             // Start SSE keepalive immediately. The agent may take 30–90s to
             // boot the container + produce its first chunk; without periodic
@@ -986,16 +1226,19 @@ ${stepOverrideInstruction}4. Write back to CoPilot — call these three tools in
                 clearInterval(writer.keepalive);
                 writer.keepalive = undefined;
               }
-              const idx = this.pendingQueue.indexOf(writer);
-              if (idx !== -1) this.pendingQueue.splice(idx, 1);
-              if (this.currentWriter === writer) this.currentWriter = null;
+              const q = this.pending.get(laneJid);
+              const idx = q ? q.indexOf(writer) : -1;
+              if (q && idx !== -1) q.splice(idx, 1);
+              if (this.active.get(laneJid) === writer) {
+                this.active.delete(laneJid);
+              }
               resolve();
             });
 
             // Route into NanoClaw's pipeline — GroupQueue → container → agent
-            this.opts.onMessage(COPILOT_JID, {
+            this.opts.onMessage(laneJid, {
               id: `http-${Date.now()}`,
-              chat_jid: COPILOT_JID,
+              chat_jid: laneJid,
               sender: senderName,
               sender_name: senderName,
               content: message,
@@ -1004,7 +1247,7 @@ ${stepOverrideInstruction}4. Write back to CoPilot — call these three tools in
             });
 
             logger.info(
-              { sender: senderName, length: message.length },
+              { lane: laneJid, sender: senderName, length: message.length },
               'HTTP channel: message received',
             );
           });
@@ -1021,7 +1264,7 @@ ${stepOverrideInstruction}4. Write back to CoPilot — call these three tools in
         logger.info({ port: COPILOT_HTTP_PORT }, 'HTTP channel listening');
         console.log(`\n  HTTP channel: http://localhost:${COPILOT_HTTP_PORT}`);
         console.log(
-          `  POST /message     { "message": "...", "sender": "..." }`,
+          `  POST /message     { "message": "...", "sender": "...", "user_id": "..." }`,
         );
         console.log(
           `  POST /investigate    { "alert_id": 123, "customer_code": "acme", "template_override": "sysmon_event_1.txt" }`,
@@ -1036,6 +1279,9 @@ ${stepOverrideInstruction}4. Write back to CoPilot — call these three tools in
         );
         console.log(`  POST /palace/forget   { "drawer_id": "..." }`);
         console.log(`  GET  /status`);
+        console.log(
+          `  POST /session/reset { "scope": "chat|investigate|all", "user_id": "..." }`,
+        );
         console.log(`  GET  /health\n`);
         resolve();
       });
@@ -1043,67 +1289,79 @@ ${stepOverrideInstruction}4. Write back to CoPilot — call these three tools in
     });
   }
 
-  async sendMessage(_jid: string, text: string): Promise<void> {
-    if (!this.currentWriter) {
-      logger.warn('HTTP channel: sendMessage called with no active SSE writer');
+  /** Close and release the lane's active writer, if it has one. */
+  private closeWriter(jid: string, reason: string): void {
+    const writer = this.active.get(jid);
+    if (!writer) return;
+    if (writer.keepalive) {
+      clearInterval(writer.keepalive);
+      writer.keepalive = undefined;
+    }
+    const event = JSON.stringify({ type: 'done' });
+    writer.res.write(`data: ${event}\n\n`);
+    writer.res.end();
+    writer.resolve();
+    this.active.delete(jid);
+    logger.info({ jid, reason }, 'HTTP channel: SSE stream closed');
+  }
+
+  async sendMessage(jid: string, text: string): Promise<void> {
+    const writer = this.active.get(jid);
+    if (!writer) {
+      // Expected on the investigation lane: its results reach CoPilot through
+      // the MCP write-back tools, not over SSE. Never fall back to another
+      // lane's writer — that is exactly the cross-talk this map prevents.
+      logger.debug(
+        { jid, length: text.length },
+        'HTTP channel: no SSE writer for lane, dropping chunk',
+      );
       return;
     }
     const event = JSON.stringify({ type: 'text', content: text });
-    this.currentWriter.res.write(`data: ${event}\n\n`);
-    logger.info({ length: text.length }, 'HTTP channel: wrote SSE text chunk');
+    writer.res.write(`data: ${event}\n\n`);
+    logger.info(
+      { jid, length: text.length },
+      'HTTP channel: wrote SSE text chunk',
+    );
   }
 
-  async setTyping(_jid: string, isTyping: boolean): Promise<void> {
+  async setTyping(jid: string, isTyping: boolean): Promise<void> {
     if (isTyping) {
       this.activeInvestigations++;
-      // Agent is starting — dequeue the next waiting SSE writer
-      if (this.pendingQueue.length > 0) {
-        this.currentWriter = this.pendingQueue.shift()!;
+      // Agent is starting — dequeue the next writer waiting on THIS lane.
+      const queue = this.pending.get(jid);
+      if (queue && queue.length > 0) {
+        this.active.set(jid, queue.shift()!);
         logger.info(
-          { remainingQueue: this.pendingQueue.length },
+          { jid, remainingQueue: queue.length },
           'HTTP channel: dequeued SSE writer',
         );
       } else {
-        logger.warn('HTTP channel: setTyping(true) but no pending SSE writer');
+        logger.debug(
+          { jid },
+          'HTTP channel: setTyping(true) with no pending SSE writer',
+        );
       }
     } else {
       // setTyping(false) fires when the container exits (~30 min idle timeout).
       // onTurnComplete already closed the stream when the agent finished the turn.
       // This is just a safety net in case onTurnComplete wasn't called.
       this.activeInvestigations = Math.max(0, this.activeInvestigations - 1);
-      if (this.currentWriter) {
+      if (this.active.has(jid)) {
         logger.warn(
+          { jid },
           'HTTP channel: setTyping(false) called with active writer — closing via safety net',
         );
-        if (this.currentWriter.keepalive) {
-          clearInterval(this.currentWriter.keepalive);
-          this.currentWriter.keepalive = undefined;
-        }
-        const event = JSON.stringify({ type: 'done' });
-        this.currentWriter.res.write(`data: ${event}\n\n`);
-        this.currentWriter.res.end();
-        this.currentWriter.resolve();
-        this.currentWriter = null;
+        this.closeWriter(jid, 'idle-timeout');
       }
     }
   }
 
-  async onTurnComplete(_jid: string): Promise<void> {
+  async onTurnComplete(jid: string): Promise<void> {
     // Called when result.status === 'success' — close the SSE stream immediately
     // rather than waiting for the container's idle timeout.
     this.activeInvestigations = Math.max(0, this.activeInvestigations - 1);
-    if (this.currentWriter) {
-      if (this.currentWriter.keepalive) {
-        clearInterval(this.currentWriter.keepalive);
-        this.currentWriter.keepalive = undefined;
-      }
-      const event = JSON.stringify({ type: 'done' });
-      this.currentWriter.res.write(`data: ${event}\n\n`);
-      this.currentWriter.res.end();
-      this.currentWriter.resolve();
-      this.currentWriter = null;
-      logger.info('HTTP channel: SSE stream closed (turn complete)');
-    }
+    this.closeWriter(jid, 'turn-complete');
   }
 
   isConnected(): boolean {
@@ -1111,10 +1369,14 @@ ${stepOverrideInstruction}4. Write back to CoPilot — call these three tools in
   }
 
   ownsJid(jid: string): boolean {
-    return jid === COPILOT_JID;
+    return jid === COPILOT_JID || jid.startsWith(`${COPILOT_JID}:`);
   }
 
   async disconnect(): Promise<void> {
+    if (this.sweepTimer) {
+      clearInterval(this.sweepTimer);
+      this.sweepTimer = null;
+    }
     if (this.server) {
       this.server.close();
       this.server = null;
