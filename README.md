@@ -211,6 +211,10 @@ HTTP_API_KEY=your-secret-key-here
 # TALON_OLLAMA_BASE_URL=http://host.docker.internal:11434
 # TALON_OLLAMA_MODEL=llama3.3:70b
 # TALON_OLLAMA_API_KEY=ollama
+
+# Optional: pin the Claude model when the provider is anthropic (read at every
+# container start; unset = the Agent SDK's default model).
+# TALON_ANTHROPIC_MODEL=claude-sonnet-5-5
 EOF
 ```
 
