@@ -49,6 +49,15 @@ import { ContainerConfig, RegisteredGroup } from './types.js';
 const { ONECLI_API_KEY } = readEnvFile(['ONECLI_API_KEY']);
 const onecli = new OneCLI({ url: ONECLI_URL, apiKey: ONECLI_API_KEY });
 
+/** The `model` a group's settings.json should carry; undefined = no field. */
+export function settingsModel(
+  config: Partial<ContainerConfig>,
+  anthropicModel?: string,
+): string | undefined {
+  if (config.provider === 'ollama') return config.ollama?.model || undefined;
+  return anthropicModel?.trim() || undefined;
+}
+
 // Sentinel markers for robust output parsing (must match agent-runner)
 const OUTPUT_START_MARKER = '---NANOCLAW_OUTPUT_START---';
 const OUTPUT_END_MARKER = '---NANOCLAW_OUTPUT_END---';
@@ -211,12 +220,10 @@ function buildVolumeMounts(
     );
   }
 
-  // Sync settings.json `model` field with the effective provider:
-  //   - provider=ollama → upsert model = ollama.model
-  //   - provider=anthropic (or unset) → remove any leftover model field so
-  //     the SDK falls back to Anthropic defaults instead of erroring with
-  //     "model qwen2.5-... doesn't exist" after a provider switch.
-  // Read-merge-write to preserve other keys (env, hooks, permissions).
+  // Sync settings.json `model` field with the effective provider
+  // (settingsModel): ollama → its model; anthropic → TALON_ANTHROPIC_MODEL
+  // when set, else no field (SDK default). Read-merge-write to preserve
+  // other keys (env, hooks, permissions).
   const effectiveConfig = mergeProviderConfig(
     PROVIDER_ENV_DEFAULTS,
     group.containerConfig,
@@ -224,20 +231,16 @@ function buildVolumeMounts(
   try {
     const raw = fs.readFileSync(settingsFile, 'utf-8');
     const parsed = JSON.parse(raw) as Record<string, unknown>;
+    // read per spawn, so changing the model in .env needs no restart
+    const { TALON_ANTHROPIC_MODEL } = readEnvFile(['TALON_ANTHROPIC_MODEL']);
+    const want = settingsModel(effectiveConfig, TALON_ANTHROPIC_MODEL);
     let dirty = false;
-    if (
-      effectiveConfig.provider === 'ollama' &&
-      effectiveConfig.ollama?.model
-    ) {
-      if (parsed.model !== effectiveConfig.ollama.model) {
-        parsed.model = effectiveConfig.ollama.model;
-        dirty = true;
-      }
-    } else if (parsed.model !== undefined) {
-      // Provider is anthropic (or unset) — strip any stale Ollama model
-      // left behind from a previous spawn. Without this, switching back
-      // to Anthropic fails with "model not found" until the file is
-      // hand-edited.
+    if (want !== undefined && parsed.model !== want) {
+      parsed.model = want;
+      dirty = true;
+    } else if (want === undefined && parsed.model !== undefined) {
+      // Strip a stale model (e.g. Ollama's after switching back to
+      // Anthropic), or the SDK errors "model not found".
       delete parsed.model;
       dirty = true;
     }
