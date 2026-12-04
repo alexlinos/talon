@@ -113,7 +113,11 @@ vi.mock('child_process', async () => {
   };
 });
 
-import { runContainerAgent, ContainerOutput } from './container-runner.js';
+import {
+  runContainerAgent,
+  ContainerOutput,
+  settingsModel,
+} from './container-runner.js';
 import type { RegisteredGroup } from './types.js';
 
 const testGroup: RegisteredGroup = {
@@ -269,5 +273,26 @@ describe('container-runner hard timeout', () => {
     fakeProc.emit('close', 137);
     await vi.advanceTimersByTimeAsync(10);
     await resultPromise;
+  });
+});
+
+describe('settingsModel', () => {
+  it('pins the Anthropic model from TALON_ANTHROPIC_MODEL', () => {
+    expect(settingsModel({ provider: 'anthropic' }, 'claude-sonnet-5-5')).toBe(
+      'claude-sonnet-5-5',
+    );
+    expect(settingsModel({}, ' claude-sonnet-5-5 ')).toBe('claude-sonnet-5-5');
+  });
+  it('leaves no model when unset, so the SDK default applies', () => {
+    expect(settingsModel({ provider: 'anthropic' }, undefined)).toBeUndefined();
+    expect(settingsModel({}, '')).toBeUndefined();
+  });
+  it('uses the Ollama model for ollama, ignoring the Anthropic one', () => {
+    expect(
+      settingsModel(
+        { provider: 'ollama', ollama: { baseUrl: 'x', model: 'llama3.2' } },
+        'claude-sonnet-5-5',
+      ),
+    ).toBe('llama3.2');
   });
 });
