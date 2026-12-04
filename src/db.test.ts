@@ -3,14 +3,20 @@ import { describe, it, expect, beforeEach } from 'vitest';
 import {
   _initTestDatabase,
   createTask,
+  deleteSession,
   deleteTask,
   getAllChats,
   getAllRegisteredGroups,
   getLastBotMessageTimestamp,
   getMessagesSince,
   getNewMessages,
+  getSession,
+  getSessionProvider,
+  getSessionRows,
   getTaskById,
+  recordSessionUsage,
   setRegisteredGroup,
+  setSession,
   storeChatMetadata,
   storeMessage,
   updateTask,
@@ -648,5 +654,127 @@ describe('registered group isMain', () => {
     const group = groups['group@g.us'];
     expect(group).toBeDefined();
     expect(group.isMain).toBeUndefined();
+  });
+});
+
+// --- session provider tracking ---
+
+describe('session provider', () => {
+  it('stores and returns the provider alongside the session', () => {
+    setSession('grp', 'sess-1', 'ollama');
+    expect(getSession('grp')).toBe('sess-1');
+    expect(getSessionProvider('grp')).toBe('ollama');
+  });
+
+  it('returns undefined provider when saved without one (legacy rows)', () => {
+    setSession('grp', 'sess-1');
+    expect(getSession('grp')).toBe('sess-1');
+    expect(getSessionProvider('grp')).toBeUndefined();
+  });
+
+  it('overwrites provider on re-save', () => {
+    setSession('grp', 'sess-1', 'ollama');
+    setSession('grp', 'sess-2', 'anthropic');
+    expect(getSession('grp')).toBe('sess-2');
+    expect(getSessionProvider('grp')).toBe('anthropic');
+  });
+
+  it('returns undefined for missing group and after delete', () => {
+    expect(getSessionProvider('nope')).toBeUndefined();
+    setSession('grp', 'sess-1', 'anthropic');
+    deleteSession('grp');
+    expect(getSession('grp')).toBeUndefined();
+    expect(getSessionProvider('grp')).toBeUndefined();
+  });
+});
+
+// --- messages require a chat row ---
+
+describe('storeMessage foreign key', () => {
+  it('rejects a message for a chat that was never registered', () => {
+    // messages.chat_jid is a FK into chats(jid) and foreign keys are enforced.
+    // A lane registered as a group but missing its chat row therefore throws
+    // on the first inbound message — inside the request handler, before any
+    // response is written, so the caller sees the connection close.
+    expect(() =>
+      storeMessage({
+        id: 'investigate-1',
+        chat_jid: 'http:copilot:investigate',
+        sender: 'copilot-webhook',
+        sender_name: 'CoPilot',
+        content: 'investigate alert 1',
+        timestamp: '100',
+      }),
+    ).toThrow();
+  });
+
+  it('accepts it once the chat row exists', () => {
+    storeChatMetadata(
+      'http:copilot:investigate',
+      '100',
+      'CoPilot Investigations',
+      'http',
+      false,
+    );
+    expect(() =>
+      storeMessage({
+        id: 'investigate-1',
+        chat_jid: 'http:copilot:investigate',
+        sender: 'copilot-webhook',
+        sender_name: 'CoPilot',
+        content: 'investigate alert 1',
+        timestamp: '100',
+      }),
+    ).not.toThrow();
+  });
+});
+
+// --- session context size ---
+
+describe('session usage', () => {
+  it('records the last turn context size against the session key', () => {
+    setSession('copilot', 'sess-1', 'anthropic');
+    recordSessionUsage('copilot', 312_410);
+
+    const row = getSessionRows().find((r) => r.group_folder === 'copilot');
+    expect(row?.input_tokens).toBe(312_410);
+    expect(row?.updated_at).toBeTruthy();
+  });
+
+  it('reports null context size until a turn is recorded', () => {
+    setSession('copilot', 'sess-1', 'anthropic');
+
+    const row = getSessionRows().find((r) => r.group_folder === 'copilot');
+    expect(row?.input_tokens).toBeNull();
+  });
+
+  it('keeps lanes that share a group folder on separate rows', () => {
+    setSession('copilot', 'chat-session', 'anthropic');
+    setSession('copilot-u-42', 'user-session', 'anthropic');
+    recordSessionUsage('copilot', 100);
+    recordSessionUsage('copilot-u-42', 900);
+
+    const rows = getSessionRows();
+    expect(rows.find((r) => r.group_folder === 'copilot')?.input_tokens).toBe(
+      100,
+    );
+    expect(
+      rows.find((r) => r.group_folder === 'copilot-u-42')?.input_tokens,
+    ).toBe(900);
+  });
+
+  it('drops the recorded usage along with the session', () => {
+    setSession('copilot', 'sess-1', 'anthropic');
+    recordSessionUsage('copilot', 500);
+    deleteSession('copilot');
+
+    expect(
+      getSessionRows().find((r) => r.group_folder === 'copilot'),
+    ).toBeUndefined();
+  });
+
+  it('is a no-op for a session that does not exist', () => {
+    expect(() => recordSessionUsage('nope', 100)).not.toThrow();
+    expect(getSessionRows()).toHaveLength(0);
   });
 });

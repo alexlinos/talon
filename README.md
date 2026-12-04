@@ -1,3 +1,6 @@
+> [!WARNING]
+> **Superseded:** Talon is replaced by **talon-analyst**, SOCFortress's new AI SOC analyst for CoPilot. This repository is no longer maintained; see the new Talon at [Get Talon](https://docs.socfortress.co/power-features/ai-analyst) for talon-analyst.
+
 <h1 align="center">
 
 <a href="https://www.socfortress.co"><img src="assets/talon-final-1024.png" alt="Talon" width="400"></a>
@@ -22,6 +25,35 @@ Talon is an automated AI SOC analyst built by <a href="https://www.socfortress.c
 </h4>
 
 ---
+
+## How CoPilot integrates now
+
+CoPilot keeps the same Talon connector, so pointing the connector's URL at talon-analyst is all the connector needs.
+
+CoPilot's **Talon v2** setting (off by default) unlocks the newer features: chat, approval-gated actions, Velociraptor endpoint actions and per-customer automation. With Talon v2 off, the original connector contract is unchanged, so upgrading CoPilot does not affect a running Talon.
+
+## Migrating to talon-analyst
+
+A high-level checklist. Follow SOCFortress's talon-analyst install guide for the details.
+
+1. Upgrade CoPilot.
+2. Install talon-analyst on the same VM as a separate Docker Compose project, following SOCFortress's install guide.
+3. Create the CoPilot service user and the read-only database user for talon-analyst.
+4. Run talon-analyst on a different port from Talon during the switch.
+5. Repoint the CoPilot Talon connector URL and API key at talon-analyst.
+6. Verify by running "Investigate with AI Analyst" on a test alert.
+7. Stop Talon and archive its install.
+
+## What doesn't carry over
+
+- **Palace memory and chat sessions.** Talon's MemPalace memory and chat sessions are not migrated. Durable lessons are re-seeded from CoPilot.
+- **The 15-minute catch-all sweep.** talon-analyst does not sweep for uninvestigated alerts on a schedule. Alerts are investigated where CoPilot's AI triggers are turned on.
+
+---
+
+# Legacy documentation (Talon)
+
+> Everything below describes the original NanoClaw-based Talon and is kept for reference only. It is no longer maintained.
 
 ---
 
@@ -198,6 +230,17 @@ What it does (idempotent — safe to re-run):
 - Probes the gateway URL (Docker bridge IP on Linux, loopback on macOS)
 - Detects groups under `groups/` and creates a OneCLI agent for each one (excluding `main`, which uses OneCLI's default agent)
 - Persists `ONECLI_URL` and `ONECLI_API_KEY` to `.env`
+- Pins `ONECLI_VERSION` in `~/.onecli/.env` so a later `docker compose up` can't drift
+
+**Version pin.** Talon targets OneCLI **1.24.0**, the all-in-one container that
+serves the REST API and gateway on ports 10254/10255. OneCLI 2.0 split that into
+separate `web` / `api` / `gateway` services and moved the REST API to port 10256,
+which breaks every `/api/agents`, `/api/secrets` and `/api/health` call in
+`scripts/`. The installer writes the pin into `~/.onecli/.env` — upstream's
+installer only honours `ONECLI_VERSION` for its own run — and refuses to
+configure a host where a 2.x stack is already installed, printing rollback
+instructions instead. Override with `ONECLI_VERSION=<version> bash
+scripts/install-onecli.sh` once the scripts are ported.
 
 If you skip this step, Talon falls back to injecting `CLAUDE_CODE_OAUTH_TOKEN` directly into the container as an env var. The fallback works in most cases, but in some environments the in-container Claude CLI requires a manual `claude /login` to bootstrap on first run. With OneCLI present, that manual step is never needed.
 
@@ -209,7 +252,16 @@ After OneCLI is running, register your Claude OAuth token (or API key) in the Va
 bash scripts/migrate-anthropic-to-vault.sh
 ```
 
-This reads `CLAUDE_CODE_OAUTH_TOKEN` (or `ANTHROPIC_API_KEY`) from `.env` and registers it as an `anthropic` secret bound to `api.anthropic.com`. The raw token stays in `.env` for now so you can verify the Vault path works first.
+This reads `CLAUDE_CODE_OAUTH_TOKEN` (or `ANTHROPIC_API_KEY`) from `.env` and registers it as an `anthropic` secret bound to `api.anthropic.com`, then **grants that secret to every OneCLI agent**. The raw token stays in `.env` for now so you can verify the Vault path works first.
+
+Registering a secret is not enough on its own — an agent with no grant to it gets refused at injection time. Non-main groups authenticate as their own agent (`agentIdentifier` in `src/container-runner.ts`), so each group's agent needs the grant. Confirm with:
+
+```bash
+onecli agents list
+onecli agents grants list --id <agent id>   # expect "Anthropic" under secrets
+```
+
+The script exits `4` if the secret registered but any agent was left without access.
 
 Restart Talon and confirm with:
 

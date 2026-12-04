@@ -26,8 +26,10 @@ import {
   resolveContainerInputPath,
   resolveGroupFolderPath,
   resolveGroupIpcPath,
+  resolveGroupSessionsPath,
 } from './group-folder.js';
 import { logger } from './logger.js';
+import { ipcKeyFor, sessionKeyFor } from './session-lane.js';
 import {
   CONTAINER_HOST_GATEWAY,
   CONTAINER_RUNTIME_BIN,
@@ -77,11 +79,24 @@ export interface ContainerInput {
   script?: string;
 }
 
+/**
+ * Token usage for one agent turn, as reported by the SDK `result` message.
+ * Context size is the sum of the three input figures — that is what grows
+ * without bound when a session is resumed indefinitely.
+ */
+export interface SessionUsage {
+  input_tokens?: number;
+  output_tokens?: number;
+  cache_creation_input_tokens?: number;
+  cache_read_input_tokens?: number;
+}
+
 export interface ContainerOutput {
   status: 'success' | 'error';
   result: string | null;
   newSessionId?: string;
   error?: string;
+  usage?: SessionUsage;
 }
 
 interface VolumeMount {
@@ -156,12 +171,12 @@ function buildVolumeMounts(
     }
   }
 
-  // Per-group Claude sessions directory (isolated from other groups)
-  // Each group gets their own .claude/ to prevent cross-group session access
+  // Per-lane Claude sessions directory. Each lane gets its own .claude/ to
+  // prevent cross-group session access — and, for lanes that share a group
+  // folder, to keep concurrent containers off the same transcripts, settings
+  // and session index.
   const groupSessionsDir = path.join(
-    DATA_DIR,
-    'sessions',
-    group.folder,
+    resolveGroupSessionsPath(sessionKeyFor(group)),
     '.claude',
   );
   fs.mkdirSync(groupSessionsDir, { recursive: true });
@@ -253,9 +268,10 @@ function buildVolumeMounts(
     readonly: false,
   });
 
-  // Per-group IPC namespace: each group gets its own IPC directory
-  // This prevents cross-group privilege escalation via IPC
-  const groupIpcDir = resolveGroupIpcPath(group.folder);
+  // Per-lane IPC namespace: each lane gets its own IPC directory. This
+  // prevents cross-group privilege escalation via IPC, and keeps two lanes
+  // that share a group folder from reading each other's piped input.
+  const groupIpcDir = resolveGroupIpcPath(ipcKeyFor(group));
   fs.mkdirSync(path.join(groupIpcDir, 'messages'), { recursive: true });
   fs.mkdirSync(path.join(groupIpcDir, 'tasks'), { recursive: true });
   fs.mkdirSync(path.join(groupIpcDir, 'input'), { recursive: true });
@@ -402,6 +418,27 @@ function buildVolumeMounts(
   }
 
   return mounts;
+}
+
+/**
+ * Effective LLM provider for a group after merging .env defaults with the
+ * group's containerConfig. Mirrors buildProviderArgs: 'ollama' only when the
+ * provider is set AND the ollama connection block is present; anything else
+ * falls back to Anthropic.
+ *
+ * Sessions are provider-specific — a transcript generated via the Ollama
+ * Anthropic-compat endpoint can't be resumed against the real Anthropic API
+ * (thinking-block signatures won't validate). Callers use this to detect a
+ * provider switch and drop the stored session instead of resuming it.
+ */
+export function resolveEffectiveProvider(
+  group: RegisteredGroup,
+): 'anthropic' | 'ollama' {
+  const config = mergeProviderConfig(
+    PROVIDER_ENV_DEFAULTS,
+    group.containerConfig,
+  );
+  return config.provider === 'ollama' && config.ollama ? 'ollama' : 'anthropic';
 }
 
 /**
@@ -612,7 +649,7 @@ export async function runContainerAgent(
   // Give this container its own inbox, mounted over the group's shared
   // /workspace/ipc/input. See resolveContainerInputPath for why a shared one
   // lets two containers steal each other's _close sentinel.
-  const inputDir = resolveContainerInputPath(group.folder, containerName);
+  const inputDir = resolveContainerInputPath(ipcKeyFor(group), containerName);
   fs.mkdirSync(inputDir, { recursive: true });
   if (!input.isMain && process.getuid?.() === 0) {
     fs.chmodSync(inputDir, 0o777);
@@ -1047,9 +1084,14 @@ export function writeTasksSnapshot(
     status: string;
     next_run: string | null;
   }>,
+  // IPC namespace to write into. Defaults to the group folder; lanes that
+  // share a folder pass their own key so they don't overwrite each other.
+  ipcKey?: string,
 ): void {
-  // Write filtered tasks to the group's IPC directory
-  const groupIpcDir = resolveGroupIpcPath(groupFolder);
+  // Write filtered tasks to the lane's IPC directory. Note the filter below
+  // still keys on groupFolder — task ownership is a property of the group,
+  // not of the lane reading the snapshot.
+  const groupIpcDir = resolveGroupIpcPath(ipcKey ?? groupFolder);
   fs.mkdirSync(groupIpcDir, { recursive: true });
 
   // Main sees all tasks, others only see their own
@@ -1078,8 +1120,9 @@ export function writeGroupsSnapshot(
   isMain: boolean,
   groups: AvailableGroup[],
   _registeredJids: Set<string>,
+  ipcKey?: string,
 ): void {
-  const groupIpcDir = resolveGroupIpcPath(groupFolder);
+  const groupIpcDir = resolveGroupIpcPath(ipcKey ?? groupFolder);
   fs.mkdirSync(groupIpcDir, { recursive: true });
 
   // Main sees all groups; others see nothing (they can't activate groups)
