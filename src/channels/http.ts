@@ -19,6 +19,7 @@ import {
 } from '../palace-client.js';
 import { computeNextRun } from '../task-scheduler.js';
 import { readEnvFile } from '../env.js';
+import { DIGEST_PRECHECK_SCRIPT } from '../digest-precheck.js';
 import { registerChannel, ChannelOpts } from './registry.js';
 import { WEBHOOK_JID } from './webhook.js';
 import { Channel, RegisteredGroup } from '../types.js';
@@ -225,10 +226,19 @@ export class HttpChannel implements Channel {
         updateTask(TASK_ID, { prompt: task.prompt });
         logger.info({ taskId: TASK_ID }, 'Updated scheduled task prompt');
       }
+      if ((existing.script ?? '') !== DIGEST_PRECHECK_SCRIPT) {
+        updateTask(TASK_ID, { script: DIGEST_PRECHECK_SCRIPT });
+        logger.info({ taskId: TASK_ID }, 'Updated scheduled task script');
+      }
       return;
     }
 
-    const fullTask = { ...task, last_run: null, last_result: null };
+    const fullTask = {
+      ...task,
+      script: DIGEST_PRECHECK_SCRIPT,
+      last_run: null,
+      last_result: null,
+    };
     fullTask.next_run = computeNextRun(fullTask);
     createTask(fullTask);
     logger.info(
