@@ -496,51 +496,13 @@ Deliver the report via `send_message` with these sections:
 
 ---
 
-#### 6d — Dispatch the verdict to the customer's notification routes (always do this)
+#### 6d — Notifications: do NOT dispatch
 
-After step 6b's `SubmitAiAnalystReportTool` returns successfully, call
-`mcp__copilot__DispatchNotificationsTool` exactly once per investigation.
-CoPilot owns the routing — it looks up the customer's
-`customer_notification_route` rows, filters by `trigger` + `min_severity`,
-and dispatches via SMTP or Shuffle using credentials stored in CoPilot's
-connectors and `customer_shuffle_integration` tables. **Talon never sees
-the Shuffle / SMTP keys** — this is the only safe path for sending the
-verdict to anyone outside CoPilot.
-
-This step is **always required** — do not skip it as "best-effort optional"
-the way earlier versions of this file framed it. The agent has historically
-under-called this tool; that's the bug you are fixing by running it every
-time.
-
-Pick the `trigger` based on `severity_assessment`:
-
-- `Critical` or `High` → `"severity_critical_or_high"`
-- anything else (`Medium`, `Low`, `Informational`) → `"investigation_complete"`
-
-Routes filter on `min_severity` independently, so passing
-`"investigation_complete"` for a Low-severity finding is correct — the
-route decides whether to actually fire.
-
-Arguments:
-
-| Field | Required | Source |
-|---|---|---|
-| `customer_code` | yes | the alert's `customer_code` |
-| `alert_id` | yes | the integer alert ID |
-| `trigger` | yes | `"severity_critical_or_high"` or `"investigation_complete"` (see above) |
-| `severity_assessment` | yes | the exact value you wrote to `ai_analyst_report.severity_assessment` |
-| `summary` | yes | the exact value you wrote to `ai_analyst_report.summary` |
-| `alert_name` | recommended | the original alert title — helps the route's format template render context |
-| `report_url` | optional | deep link back to the report in CoPilot if you have one |
-
-Treat the response as best-effort delivery: a non-2xx response or an
-error field is logged-and-moved-on, **not** a reason to mark the
-investigation failed (the report itself already landed in step 6b).
-Successful responses return per-route outcomes including `dispatched`,
-`skipped` (idempotency hits), and `failed` counts, plus any
-`shuffle_execution_id`s for forensic correlation.
-
-Full operator-side reference: `notifications.md` in this group's directory.
+Do **not** call `mcp__copilot__DispatchNotificationsTool`. CoPilot fires the
+`investigation_complete` notification routes itself as soon as step 6b's
+report is saved. A second call from here sent every alert email twice
+(observed on all 49 alerts, 2026-11-23 to 2026-12-07). The tool remains
+available only for an operator who explicitly asks to re-send a notification.
 
 ---
 
@@ -603,7 +565,7 @@ Full operator-side reference: `notifications.md` in this group's directory.
   - `CollectArtifactDetailsTool` / `FindArtifactDetailsTool` — get artifact spec and parameters before collecting
   - `CollectArtifactTool` — initiate an artifact collection on a client (returns flow ID)
   - `GetCollectionResultsTool` — retrieve results for a completed collection (includes retry logic)
-- `mcp__shuffle__*` — Shuffle's hosted catalog of 3,000+ SaaS integrations. Use for **interactive** mid-investigation tool calls (e.g. "search Outlook for this user's mailbox," "post a Slack thread to #soc," "open a Jira ticket"). For post-investigation notification fan-out use `mcp__copilot__DispatchNotificationsTool` instead — that path goes through CoPilot's routing engine.
+- `mcp__shuffle__*` — Shuffle's hosted catalog of 3,000+ SaaS integrations. Use for **interactive** mid-investigation tool calls (e.g. "search Outlook for this user's mailbox," "post a Slack thread to #soc," "open a Jira ticket"). Post-investigation notification fan-out is not your job: CoPilot does it when the report is saved (see 6d).
   - `AuthenticateTool` — verify the Shuffle API key + report active org scope
   - `GetAppsTool` — list every Shuffle app the key has access to (including the customer's authenticated apps in their org)
   - `RunAppAgentTool` — kick off an AI-agent run scoped to one app with natural-language `input_text`. Returns `execution_id` + `authorization` for polling.
