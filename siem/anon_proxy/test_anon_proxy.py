@@ -179,3 +179,81 @@ def test_child_is_overridable(tmp_path, monkeypatch):
     monkeypatch.setenv("ANON_PROXY_CHILD", "/workspace/extra/copilot-mcp/copilot-mcp.sh")
     mod = _fresh_module(tmp_path / "t.json")
     assert mod.CHILD_WRAPPER.name == "copilot-mcp.sh"
+
+
+# --------------------------------------------------------------------------- #
+# Aggregation bucket keys
+# --------------------------------------------------------------------------- #
+# A bucket key carries a field's value but not its name, so field-name mapping
+# alone never sees it. The proxy reads the agg -> field map off the request.
+AGG_REQUEST = {
+    "index": "wazuh-*",
+    "body": {
+        "size": 0,
+        "aggs": {
+            "by_host": {
+                "terms": {"field": "agent_name"},
+                "aggs": {"by_target": {"terms": {"field": "data_win_eventdata_targetUserName.keyword"}}},
+            },
+            "by_rule": {"terms": {"field": "rule_id"}},
+        },
+    },
+}
+
+AGG_RESPONSE = {
+    "hits": {"total": {"value": 7}, "hits": []},
+    "aggregations": {
+        "by_host": {"buckets": [{
+            "key": "WIN-DC01", "doc_count": 5,
+            "by_target": {"buckets": [{"key": "jdoe", "key_as_string": "jdoe", "doc_count": 5}]},
+        }]},
+        "by_rule": {"buckets": [{"key": "92052", "doc_count": 7}]},
+    },
+}
+
+
+def test_agg_fields_reads_nested_and_string_requests(mod):
+    want = {"by_host": "agent_name", "by_target": "data_win_eventdata_targetUserName", "by_rule": "rule_id"}
+    assert mod.agg_fields(AGG_REQUEST) == want
+    # Some tools take the query DSL as a JSON string.
+    assert mod.agg_fields({"query_dsl": json.dumps(AGG_REQUEST["body"])}) == want
+
+
+def test_bucket_keys_are_tokenized_by_their_field(mod):
+    anon = mod.Anonymizer(mod.TokenMap())
+    block = {"type": "text", "text": json.dumps(AGG_RESPONSE)}
+    out = anon.anonymize_content_blocks([block], mod.agg_fields(AGG_REQUEST))
+    text = out[0]["text"]
+    aggs = json.loads(text)["aggregations"]
+
+    assert "WIN-DC01" not in text and "jdoe" not in text
+    host = aggs["by_host"]["buckets"][0]
+    assert host["key"] == anon.anonymize_obj({"agent_name": "WIN-DC01"})["agent_name"]
+    target = host["by_target"]["buckets"][0]
+    assert target["key"] == target["key_as_string"] != "jdoe"
+    # Preserved fields stay in clear for correlation.
+    assert aggs["by_rule"]["buckets"][0]["key"] == "92052"
+
+
+def test_agg_named_after_a_field_needs_no_request(mod):
+    anon = mod.Anonymizer(mod.TokenMap())
+    out = anon.anonymize_obj({"aggregations": {"agent_name": {"buckets": [{"key": "WIN-DC01"}]}}})
+    assert out["aggregations"]["agent_name"]["buckets"][0]["key"].startswith("HOST_")
+
+
+def test_proxy_wires_request_aggs_to_the_response(mod, monkeypatch, capsys):
+    import io
+
+    proxy = mod.Proxy()
+    req = {"jsonrpc": "2.0", "id": 7, "method": "tools/call",
+           "params": {"name": "search_documents", "arguments": AGG_REQUEST}}
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(req) + "\n"))
+    proxy._client_to_child(io.BytesIO())
+
+    resp = {"jsonrpc": "2.0", "id": 7,
+            "result": {"content": [{"type": "text", "text": json.dumps(AGG_RESPONSE)}]}}
+    proxy._child_to_client(io.BytesIO((json.dumps(resp) + "\n").encode()))
+
+    written = capsys.readouterr().out
+    assert "jdoe" not in written and "WIN-DC01" not in written
+    assert proxy._pending_aggs == {}

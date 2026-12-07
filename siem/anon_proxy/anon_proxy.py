@@ -212,6 +212,36 @@ _WIN_USER_PATH_RE = re.compile(r'(?i)(C:\\Users\\)([^\\]+)(\\)')
 _LINUX_HOME_RE = re.compile(r'(/home/)([^/]+)(/)')
 
 
+def agg_fields(obj: Any, out: dict | None = None, depth: int = 0) -> dict[str, str]:
+    """Map each aggregation name in a search request to the field it buckets on.
+
+    Bucket keys in the response carry the field's values but not its name, so
+    without this map a terms agg on a user field returns the users in clear.
+    Walks sub-aggs and JSON-string arguments; a name used twice keeps the last.
+    """
+    out = {} if out is None else out
+    if depth > 20:
+        return out
+    if isinstance(obj, str) and obj.lstrip().startswith("{"):
+        try:
+            obj = json.loads(obj)
+        except (json.JSONDecodeError, ValueError):
+            return out
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if k in ("aggs", "aggregations") and isinstance(v, dict):
+                for name, body in v.items():
+                    for spec in (body.values() if isinstance(body, dict) else ()):
+                        if isinstance(spec, dict) and isinstance(spec.get("field"), str):
+                            out[name] = spec["field"].removesuffix(".keyword")
+                            break
+            agg_fields(v, out, depth + 1)
+    elif isinstance(obj, list):
+        for item in obj:
+            agg_fields(item, out, depth + 1)
+    return out
+
+
 def _is_internal_ip(addr: str) -> bool:
     try:
         ip = ipaddress.ip_address(addr)
@@ -243,6 +273,8 @@ class Anonymizer:
         self._internal_ip_prefix: str = config.get("internal_ip_token_prefix", "IP_INT")
         self._scan_user_paths: bool = config.get("scan_user_paths", True)
         self._scan_inline_ips: bool = config.get("scan_inline_ips", True)
+        # agg name -> field for the response being anonymized; see agg_fields().
+        self._agg_fields: dict[str, str] = {}
 
     #: Guard against pathological nesting while still reaching real payloads.
     _MAX_JSON_DEPTH = 6
@@ -327,7 +359,17 @@ class Anonymizer:
     def anonymize_obj(self, obj: Any, parent_key: str = "", depth: int = 0) -> Any:
         """Recursively walk a deserialized JSON object and anonymize PII values."""
         if isinstance(obj, dict):
-            return {k: self._anonymize_value(k, v, depth) for k, v in obj.items()}
+            out = {k: self._anonymize_value(k, v, depth) for k, v in obj.items()}
+            if parent_key and isinstance(obj.get("buckets"), list):
+                # parent_key is the agg name; an unmapped name may itself be a field.
+                field = self._agg_fields.get(parent_key, parent_key)
+                for raw, anon in zip(obj["buckets"], out["buckets"]):
+                    if not isinstance(raw, dict):
+                        continue
+                    for k in ("key", "key_as_string"):
+                        if isinstance(raw.get(k), str):
+                            anon[k] = self._anonymize_string(field, raw[k], depth)
+            return out
         elif isinstance(obj, list):
             return [self.anonymize_obj(item, parent_key, depth) for item in obj]
         elif isinstance(obj, str):
@@ -340,8 +382,12 @@ class Anonymizer:
             return self._anonymize_string(key, value, depth)
         return self.anonymize_obj(value, key, depth)
 
-    def anonymize_content_blocks(self, content: list) -> list:
-        """Anonymize MCP tool-result content blocks (list of {type, text})."""
+    def anonymize_content_blocks(self, content: list, aggs: dict | None = None) -> list:
+        """Anonymize MCP tool-result content blocks (list of {type, text}).
+
+        *aggs* is agg_fields() of the request, so bucket keys get their field's token.
+        """
+        self._agg_fields = aggs or {}
         result = []
         for block in content:
             if not isinstance(block, dict) or block.get("type") != "text":
@@ -399,6 +445,8 @@ class Proxy:
 
         # id → method for in-flight requests
         self._pending: dict[Any, str] = {}
+        # id → agg name → field, for tools/call requests that aggregate
+        self._pending_aggs: dict[Any, dict[str, str]] = {}
         self._pending_lock = threading.Lock()
 
         # Protects writes to sys.stdout so both threads don't interleave
@@ -436,6 +484,10 @@ class Proxy:
                     with self._pending_lock:
                         self._pending.pop(msg_id, None)
                     continue
+                aggs = agg_fields((msg.get("params") or {}).get("arguments"))
+                if aggs and msg_id is not None:
+                    with self._pending_lock:
+                        self._pending_aggs[msg_id] = aggs
 
             child_stdin.write(raw_line.encode())
             child_stdin.flush()
@@ -453,6 +505,7 @@ class Proxy:
             msg_id = msg.get("id")
             with self._pending_lock:
                 method = self._pending.pop(msg_id, None) if msg_id is not None else None
+                aggs = self._pending_aggs.pop(msg_id, None) if msg_id is not None else None
 
             # Inject deanonymize into tools/list results
             if method == "tools/list" and "result" in msg:
@@ -465,7 +518,7 @@ class Proxy:
             elif method == "tools/call" and "result" in msg:
                 content = msg["result"].get("content")
                 if isinstance(content, list):
-                    msg["result"]["content"] = self.anonymizer.anonymize_content_blocks(content)
+                    msg["result"]["content"] = self.anonymizer.anonymize_content_blocks(content, aggs)
 
             self._write(msg)
 
