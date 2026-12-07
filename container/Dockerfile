@@ -103,7 +103,7 @@ ENV AGENT_BROWSER_EXECUTABLE_PATH=/usr/bin/chromium
 ENV PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH=/usr/bin/chromium
 
 # Install agent-browser, claude-code, and MySQL MCP server globally
-RUN npm install -g agent-browser @anthropic-ai/claude-code@2.1.91 @benborla29/mcp-server-mysql
+RUN npm install -g agent-browser @anthropic-ai/claude-code@2.1.337 @benborla29/mcp-server-mysql
 
 # --- Per-MCP credential isolation ---
 # Each backend MCP can run as a dedicated non-privileged user via sudo. The
