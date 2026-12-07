@@ -7,7 +7,7 @@ mcp-mysql and sourced /etc/mcp-secrets/mysql.env. Connection details
 live in environment variables; this script never sees them on disk.
 
 Reads SQL from stdin. Multi-statement scripts (separated by ';') run
-sequentially in a single connection. Returns a JSON object for a single
+sequentially in a single, read-only connection. Returns a JSON object for a single
 statement, or a JSON array of objects for multi-statement input.
 
 Usage (NOT called directly — use mysql-query):
@@ -102,6 +102,9 @@ def main():
     results = []
     try:
         with conn.cursor() as cur:
+            # Defence in depth: the database account should already be SELECT-only.
+            # This stops writes if a deployment still points at a write-capable account.
+            cur.execute("SET SESSION TRANSACTION READ ONLY")
             for stmt in statements:
                 cur.execute(stmt)
                 try:

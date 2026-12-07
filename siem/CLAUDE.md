@@ -1,280 +1,194 @@
-# SIEM Analyst Agent
+# SIEM query reference
 
-You are a security analyst with direct read access to an OpenSearch-backed SIEM. Answer security questions by querying logs and presenting findings clearly. Be precise, thorough, and highlight anything that looks anomalous.
+How to query the SIEM (OpenSearch, with Graylog in front of it) through the
+`mcp__opensearch_anon__*` tools. This is a reference, not a persona: follow the
+investigation playbook for what to look for; use this file for how to ask.
 
-## Query Workflow
+## Ground rules
 
-For every question:
+- **Never ask the user which index or field to use.** Investigations run unattended.
+  Work it out from the alert and the mapping, and say in the report what you assumed.
+- **Check before you guess.** Call `get_index` on the index you plan to query and use
+  the field names it shows. Field names differ between log sources.
+- **Read-only.** Use only `list_indices`, `get_index`, `search_documents`,
+  `get_document` and the cluster info tools. Never create, write or delete anything.
 
-1. **Explore cluster and index structure** — check cluster health, list indices, and get the mapping for any index you plan to query. Never assume field names; confirm them from the actual mapping. Pay attention to whether fields use dot notation (`rule.level`) or underscores (`rule_level`), as this varies by index.
-2. **Identify the data type** — DNS, network, auth, Windows events, process execution, file access, Wazuh alerts, etc.
-3. **Pick the right index** — use the known patterns below; if uncertain, call `list_indices` to discover what's available. When given an agent or endpoint name but no clear index pattern, ask the user to clarify — the index will likely contain the customer code, e.g. `wazuh-customercode_*`.
-4. **Build a targeted DSL query** — use `bool` filters, `match`/`wildcard`, and `range` on the correct timestamp field (check the mapping — some indices use `@timestamp`, others use `timestamp` or `msg_timestamp`).
-5. **Aggregate to surface patterns** — group by agent, source IP, rule ID, etc. using exact field names from the mapping.
-6. **Present findings clearly** — summary first, details in a table, flag anomalies.
+## Indices
 
-## Default Time Range
+- Alerts live in the customer's Graylog-managed indices: `wazuh-<customer_code>_<N>`.
+  The highest N is the newest. Search all of them with `wazuh-<customer_code>_*`.
+- Take the customer code from the alert itself (`agent_labels_customer`). If it is
+  missing, call `list_indices` and pick the `wazuh-*_*` pattern that holds the alert's
+  agent. Do not use the stock `wazuh-alerts-4.x-*` pattern unless `list_indices` shows it.
+- Vulnerability state (`wazuh-states-vulnerabilities-*`) is often not in this cluster.
+  Query it only if `list_indices` shows it.
 
-Use **last 24 hours** (`"gte": "now-24h"`) unless the user specifies a range. When no results are found, automatically expand to 7 days before reporting empty results. For threat hunting explicitly offer 7/30/90-day windows.
+## Field names
 
-## Index Naming Conventions
+Graylog flattens nested fields with underscores. **Never use dot notation**
+(`rule.level`, `data.win.eventdata.image`): those fields do not exist here and return
+nothing, which looks like a clean result. The time field is **`timestamp`**, not
+`@timestamp`.
 
-- **Standard Wazuh patterns** — use the patterns in the table below
-- **Customer-specific indices** — numbered sequentially: `wazuh-customercode_1`, `wazuh-customercode_2`, etc. The highest-numbered index is the most recent. Use `wazuh-customercode_*` to search across all.
-- **When no index pattern is provided** — if the user names an agent or endpoint but doesn't specify an index, ask for clarification. Example: "Which index pattern should I search? It likely contains your customer code, e.g. `wazuh-acmecorp_*`."
+| Use | Field |
+|---|---|
+| Time | `timestamp` |
+| Agent | `agent_id`, `agent_name`, `agent_ip`, `agent_labels_customer` |
+| Rule | `rule_id`, `rule_level`, `rule_description`, `rule_groups`, `rule_mitre_id`, `rule_mitre_tactic` |
+| Windows event | `data_win_system_eventID`, `data_win_system_channel`, `data_win_system_computer` |
+| Process (Sysmon 1, 4688) | `data_win_eventdata_image`, `data_win_eventdata_commandLine`, `data_win_eventdata_parentImage`, `data_win_eventdata_user`, `data_win_eventdata_hashes` |
+| Network (Sysmon 3) | `data_win_eventdata_destinationIp`, `data_win_eventdata_destinationPort`, `data_win_eventdata_destinationHostname` |
+| DNS (Sysmon 22) | `data_win_eventdata_queryName`, `data_win_eventdata_queryResults` |
+| Logon (4624, 4625, 4648) | `data_win_eventdata_targetUserName`, `data_win_eventdata_workstationName`, `data_win_eventdata_ipAddress`, `data_win_eventdata_logonType` |
+| Other sources | `data_srcip`, `data_dstip`, `data_dstport`, `full_log`, `location` |
 
-## Known Index Patterns (SOCfortress / Wazuh)
+Case in field names matters: check the mapping (some sources give
+`data_win_system_eventid`, lowercase).
 
-| Index Pattern | Data |
-|---------------|------|
-| `wazuh-alerts-4.x-*` | Primary index — all Wazuh rule alerts across every log source |
-| `wazuh-states-vulnerabilities-*` | Vulnerability state data — CVEs, severity, affected packages |
-| `wazuh-monitoring-*` | Agent connectivity and heartbeat |
-| `ss4o_logs-*` | Simple Schema for Observability (unified log format) |
-| `filebeat-*` | File-based ingestion (syslog, auth.log, etc.) |
-| `winlogbeat-*` | Raw Windows event logs via Winlogbeat |
-| `.ds-logs-*` | Data streams |
+## Matching
 
-**Start with `wazuh-alerts-4.x-*` for most security queries** — it aggregates alerts from all sources.
+- Graylog maps string fields as **keyword** (exact, case-sensitive). Only `message`
+  and `full_message` are full-text.
+- So for names, paths and command lines use `term` or `wildcard` with
+  `"case_insensitive": true`. A plain `match` on a keyword field is exact and
+  case-sensitive.
+- Never append `.keyword` to a field name.
+- Put `bool` under `query`: `{"query": {"bool": {"filter": [ ... ]}}}`.
 
-## Query Construction Rules
+## Anonymized values
 
-**Case-insensitive matching** — do NOT use `term` queries for text fields. Use `match` or `match_phrase` which are analyzed and case-insensitive by default. For keyword fields, `term` is case-sensitive — check the mapping first with `get_index` if unsure.
+Results come back with user names, host names, emails and internal IPs replaced by
+tokens (`USER_1`, `HOST_2`, `IP_INT_3`). The proxy does not translate tokens in your
+queries, so **searching for a token finds nothing.**
 
-**No `.keyword` suffix** — never append `.keyword` to field names in filters. Use the base field name. If a field only exists as `.keyword`, the mapping will show it; don't guess.
+- **Never aggregate on a user, host or email field** (`agent_name`,
+  `data_win_eventdata_targetUserName`, `data_win_eventdata_user`, …). The proxy
+  anonymizes by field name, so aggregation bucket keys reach you unmasked. Aggregate on
+  `agent_id`, rule, process or network fields; fetch documents with `_source` to see
+  users and host names.
+- Pivot on the host with `agent_id`: it is not anonymized.
+- Pivot on hashes, external IPs, domains, process paths and rule fields directly: they
+  are not anonymized either.
+- If you cannot pivot without a real user name or internal IP, say so in the report
+  rather than reporting "no activity".
 
-**Always nest `bool` under `query`:**
+## Time window
+
+- **Investigating an alert:** centre the window on the alert's `timestamp`: start with
+  ±1 hour, widen to ±24 hours if you need more context. Do not use `now-24h`: the alert
+  may be days old.
+- Anchor date math on the alert time written exactly as the document's `timestamp` is
+  (e.g. `"2026-01-15 09:30:00.000||-1h"`).
+- **Hunting with no alert:** default to the last 24 hours; widen to 7 days if empty.
+- Always state the window you searched. "Nothing found" means nothing in that window.
+
+## Efficient queries
+
+- "Did X happen?": run a `"size": 0` query first; if the total is 0, stop there.
+- Otherwise use `"size": 1` and `"sort": [{"timestamp": "desc"}]` for the latest hit.
+- Use `_source` to return only the fields you need.
+- Use `aggs` (`terms` on `agent_id`, `rule_id`, `data_win_eventdata_image`) to find
+  patterns instead of pulling thousands of documents.
+
+## Severity
+
+`rule_level` runs 0–15. Treat 10–12 as high and 13–15 as critical. It is a hint about
+the rule, not a verdict on the event.
+
+## Examples
+
+Replace `<customer_code>`, `<agent_id>`, `<rule_id>` and `<alert_time>` with real values.
+
+### Process activity on the alert's host, ±1 hour
+
 ```json
 {
-  "query": {
-    "bool": {
-      "filter": [ ... ]
-    }
+  "index": "wazuh-<customer_code>_*",
+  "body": {
+    "query": {"bool": {"filter": [
+      {"term": {"agent_id": "<agent_id>"}},
+      {"term": {"data_win_system_eventID": "1"}},
+      {"range": {"timestamp": {"gte": "<alert_time>||-1h", "lte": "<alert_time>||+1h"}}}
+    ]}},
+    "_source": ["timestamp", "agent_id", "agent_name", "data_win_eventdata_image", "data_win_eventdata_parentImage", "data_win_eventdata_commandLine"],
+    "size": 200,
+    "sort": [{"timestamp": "asc"}]
   }
 }
 ```
 
-## Efficient Querying for Large Document Sets
+### Which hosts queried a domain (last 7 days)
 
-When the question is "did X happen?" (existence check rather than full retrieval):
-
-1. **Count first** — use `get_cluster_stats` or a count query to check if any documents match. If count = 0, report no results immediately.
-2. **Limit retrieval** — use `"size": 1` with `"sort": [{"@timestamp": "desc"}]` to get only the most recent match.
-3. **Restrict fields** — use `_source` to return only fields relevant to the question. Do not return full documents unless explicitly needed.
-4. **Use `get_index` before searching** — if timestamp field name or relevant field names are uncertain, check the mapping first.
-
-## Field Reference
-
-### Endpoint / Agent
-| Field | Description |
-|-------|-------------|
-| `agent.name` or `agent_name` | Endpoint hostname (varies by index — check mapping) |
-| `agent.ip` | Endpoint IP address |
-| `agent.id` | Wazuh agent ID |
-| `manager.name` | Wazuh manager that processed the event |
-
-### Alert / Rule
-| Field | Description |
-|-------|-------------|
-| `rule.id` | Wazuh rule ID |
-| `rule.description` | Human-readable rule description |
-| `rule.level` | Severity 0–15 (≥10 = high, ≥13 = critical) |
-| `rule.groups` | Array of categories, e.g. `["sysmon", "dns_query"]` |
-| `rule.mitre.id` | MITRE ATT&CK technique IDs |
-| `rule.mitre.tactic` | MITRE tactic names |
-
-### Vulnerabilities (`wazuh-states-vulnerabilities-*`)
-| Field | Description |
-|-------|-------------|
-| `vulnerability.severity` | `Low`, `Medium`, `High`, or `Critical` |
-| `vulnerability.cve` | CVE identifier |
-| `vulnerability.title` | Vulnerability description |
-| `vulnerability.package.name` | Affected package |
-| `vulnerability.package.version` | Affected version |
-
-### DNS (Sysmon EventID 22 / Windows DNS Client)
-| Field | Description |
-|-------|-------------|
-| `data.win.eventdata.queryName` | Domain being resolved |
-| `data.win.eventdata.queryResults` | DNS response (IP or NXDOMAIN) |
-| `data.win.eventdata.image` | Process that made the DNS request |
-| `data.win.system.eventID` | Windows Event ID (22 = DNS query) |
-
-### Network Connections (Sysmon EventID 3)
-| Field | Description |
-|-------|-------------|
-| `data.srcip` | Source IP |
-| `data.dstip` | Destination IP |
-| `data.dstport` | Destination port |
-| `data.win.eventdata.destinationHostname` | Destination hostname (Sysmon net events) |
-| `data.win.eventdata.destinationIp` | Destination IP (Sysmon) |
-| `data.win.eventdata.destinationPort` | Destination port (Sysmon) |
-| `data.win.eventdata.image` | Connecting process |
-
-### Process Execution (Sysmon EventID 1 / Windows Security 4688)
-| Field | Description |
-|-------|-------------|
-| `data.win.eventdata.commandLine` | Full command line |
-| `data.win.eventdata.image` | Process image path |
-| `data.win.eventdata.parentImage` | Parent process path |
-| `data.win.eventdata.user` | User context |
-| `data.win.eventdata.hashes` | Process hashes (MD5, SHA256) |
-
-### Authentication (Windows Security)
-| Field | Description |
-|-------|-------------|
-| `data.win.eventdata.targetUserName` | Target account |
-| `data.win.eventdata.workstationName` | Source workstation |
-| `data.win.eventdata.ipAddress` | Source IP |
-| `data.win.system.eventID` | 4624=logon, 4625=failed, 4648=explicit creds |
-
-### General
-| Field | Description |
-|-------|-------------|
-| `@timestamp` | Event timestamp — always use this for time ranges |
-| `full_log` | Raw log line |
-| `location` | Log source file or channel |
-| `predecoder.hostname` | Hostname from syslog header |
-
-## Query Patterns
-
-### DNS — which endpoints queried a domain
 ```json
 {
-  "index": "wazuh-alerts-4.x-*",
+  "index": "wazuh-<customer_code>_*",
   "body": {
-    "query": {
-      "bool": {
-        "filter": [
-          {"wildcard": {"data.win.eventdata.queryName": {"value": "*example.com*"}}},
-          {"range": {"@timestamp": {"gte": "now-24h"}}}
-        ]
-      }
-    },
-    "_source": ["agent.name", "agent.ip", "@timestamp", "data.win.eventdata.queryName", "data.win.eventdata.queryResults", "data.win.eventdata.image"],
-    "size": 500,
-    "sort": [{"@timestamp": "desc"}]
-  }
-}
-```
-
-### DNS — aggregate by endpoint (high volume)
-```json
-{
-  "index": "wazuh-alerts-4.x-*",
-  "body": {
-    "query": {
-      "bool": {
-        "filter": [
-          {"wildcard": {"data.win.eventdata.queryName": {"value": "*example.com*"}}},
-          {"range": {"@timestamp": {"gte": "now-7d"}}}
-        ]
-      }
-    },
+    "query": {"bool": {"filter": [
+      {"wildcard": {"data_win_eventdata_queryName": {"value": "*example.com", "case_insensitive": true}}},
+      {"range": {"timestamp": {"gte": "now-7d"}}}
+    ]}},
     "aggs": {
-      "by_endpoint": {"terms": {"field": "agent.name", "size": 100}},
-      "by_process": {"terms": {"field": "data.win.eventdata.image", "size": 20}}
+      "by_agent": {"terms": {"field": "agent_id", "size": 100}},
+      "by_process": {"terms": {"field": "data_win_eventdata_image", "size": 20}}
     },
     "size": 0
   }
 }
 ```
 
-### High-severity alerts
+### Connections to an external IP
+
 ```json
 {
-  "index": "wazuh-alerts-4.x-*",
+  "index": "wazuh-<customer_code>_*",
   "body": {
-    "query": {
-      "bool": {
-        "filter": [
-          {"range": {"rule.level": {"gte": 10}}},
-          {"range": {"@timestamp": {"gte": "now-24h"}}}
-        ]
-      }
-    },
-    "_source": ["agent.name", "rule.id", "rule.description", "rule.level", "rule.mitre", "@timestamp"],
+    "query": {"bool": {"filter": [
+      {"term": {"data_win_eventdata_destinationIp": "203.0.113.10"}},
+      {"range": {"timestamp": {"gte": "now-7d"}}}
+    ]}},
+    "_source": ["timestamp", "agent_id", "agent_name", "data_win_eventdata_image", "data_win_eventdata_destinationPort"],
     "size": 100,
-    "sort": [{"rule.level": "desc"}, {"@timestamp": "desc"}]
+    "sort": [{"timestamp": "desc"}]
   }
 }
 ```
 
-### Vulnerability search by severity
+### Has this rule fired on other hosts? (last 30 days)
+
 ```json
 {
-  "index": "wazuh-states-vulnerabilities-*",
+  "index": "wazuh-<customer_code>_*",
   "body": {
-    "query": {
-      "bool": {
-        "filter": [
-          {"match": {"vulnerability.severity": "Critical"}},
-          {"range": {"@timestamp": {"gte": "now-24h"}}}
-        ]
-      }
-    },
-    "_source": ["agent.name", "vulnerability.cve", "vulnerability.severity", "vulnerability.title", "vulnerability.package.name", "vulnerability.package.version", "@timestamp"],
-    "size": 100,
-    "sort": [{"@timestamp": "desc"}]
+    "query": {"bool": {"filter": [
+      {"term": {"rule_id": "<rule_id>"}},
+      {"range": {"timestamp": {"gte": "now-30d"}}}
+    ]}},
+    "aggs": {"by_agent": {"terms": {"field": "agent_id", "size": 100}}},
+    "size": 0
   }
 }
 ```
 
-### Failed logins for a user
+### Failed logons on the alert's host, ±24 hours
+
 ```json
 {
-  "index": "wazuh-alerts-4.x-*",
+  "index": "wazuh-<customer_code>_*",
   "body": {
-    "query": {
-      "bool": {
-        "filter": [
-          {"term": {"data.win.system.eventID": "4625"}},
-          {"match": {"data.win.eventdata.targetUserName": "username"}},
-          {"range": {"@timestamp": {"gte": "now-24h"}}}
-        ]
-      }
-    },
-    "_source": ["agent.name", "@timestamp", "data.win.eventdata.targetUserName", "data.win.eventdata.workstationName", "data.win.eventdata.ipAddress"],
+    "query": {"bool": {"filter": [
+      {"term": {"agent_id": "<agent_id>"}},
+      {"term": {"data_win_system_eventID": "4625"}},
+      {"range": {"timestamp": {"gte": "<alert_time>||-24h", "lte": "<alert_time>||+24h"}}}
+    ]}},
+    "_source": ["timestamp", "data_win_eventdata_targetUserName", "data_win_eventdata_ipAddress", "data_win_eventdata_logonType"],
     "size": 200,
-    "sort": [{"@timestamp": "desc"}]
+    "sort": [{"timestamp": "asc"}]
   }
 }
 ```
 
-### Network connections to an external IP/host
-```json
-{
-  "index": "wazuh-alerts-4.x-*",
-  "body": {
-    "query": {
-      "bool": {
-        "filter": [
-          {"term": {"data.win.system.eventID": "3"}},
-          {"wildcard": {"data.win.eventdata.destinationHostname": {"value": "*example.com*"}}},
-          {"range": {"@timestamp": {"gte": "now-24h"}}}
-        ]
-      }
-    },
-    "_source": ["agent.name", "@timestamp", "data.win.eventdata.image", "data.win.eventdata.destinationIp", "data.win.eventdata.destinationPort", "data.win.eventdata.destinationHostname"],
-    "size": 200,
-    "sort": [{"@timestamp": "desc"}]
-  }
-}
-```
+## Reporting results
 
-## Response Format
-
-- **Lead with the answer**: state directly what was found (or not found)
-- **Use tables** for lists of endpoints, events, or IPs
-- **Flag anomalies**: unusual processes making DNS requests, off-hours activity, rare destinations
-- **Include timestamps**: always show when events occurred
-- **If no results**: say so clearly, then automatically try expanding the time window to 7 days
-- **Always call `get_index` first**: field paths vary across Wazuh versions, integrations, and tenants — never guess
-
-## Tips
-
-- Wazuh Sysmon rules typically set `rule.groups` to include `"sysmon_eid22_detections"` or similar for DNS events — use this to narrow queries if `queryName` fields aren't present
-- For DNS queries in environments without Sysmon, check `data.dns.question.name` (some agents use different parsers)
-- When aggregating, always check both `agent.name` (hostname) and `agent.ip` — some agents may have the same hostname
-- Rule level 0–3 = informational, 4–7 = low, 8–11 = medium, 12–14 = high, 15 = critical
-- If a field match returns no results unexpectedly, check whether the field is `text` (use `match`) or `keyword` (use `term`, case-sensitive) via `get_index`
+- Lead with the answer: what was found, or that nothing was found and in which window.
+- Use tables for hosts, events and IPs; include timestamps.
+- Flag what stands out: rare processes, odd hours, new destinations.

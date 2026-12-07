@@ -63,7 +63,6 @@ A high-level checklist. Follow SOCFortress's talon-analyst install guide for the
 - **Two trigger paths** — real-time via `POST /investigate` (CoPilot calls this when an alert is created) and a 15-minute scheduled sweep as a safety net
 - **Writes back to CoPilot** — job status, full report, and enriched IOCs are persisted in CoPilot's database via its REST API; no direct database writes
 - **Privacy-aware by default** — an anonymizing MCP proxy intercepts raw SIEM events and replaces PII (usernames, hostnames, internal IPs) with session tokens before they reach the cloud model; a built-in `deanonymize` tool restores real values in the final report
-- **Optional local LLM analysis** — if [Ollama](https://ollama.com) is running, the agent routes raw event interpretation through a local model instead of the cloud; no config needed if Ollama is on the same host
 - **Alert-type prompt templates** — per-alert-type investigation guides (Sysmon Event 1, 3, 7, 11, 22) are loaded automatically based on the alert's `rule.groups` field; add new templates without touching code
 
 ---
@@ -113,8 +112,7 @@ A high-level checklist. Follow SOCFortress's talon-analyst install guide for the
 │  wazuh-mcp          — Wazuh manager API (agents, rules, SCA) │
 │  velociraptor-mcp   — Velociraptor DFIR (artifacts, VQL, collections) │
 │  shuffle-mcp        — Shuffle SOAR catalog (3,000+ apps, agent runs) │
-│  cve-mcp            — CVE/EPSS/KEV + IOC enrichment (27 tools, 21 sources) │
-│  ollama (optional)  — local LLM for sensitive event data   │
+│  cve-mcp            — CVE/EPSS/KEV + IOC enrichment (28 tools) │
 └────────────────────────────────────────────────────────────┘
 ```
 
@@ -145,11 +143,7 @@ See [docs/ANON_PROXY.md](docs/ANON_PROXY.md) for a full walkthrough of the proxy
 
 ## Local LLM Support (Ollama)
 
-Two distinct Ollama integrations, used independently or together:
-
-**1. IOC extraction tool (existing)** — when an investigation runs, the agent routes raw-event interpretation through a local Ollama model so the full event JSON never leaves the host. The cloud agent still runs the investigation; Ollama just handles the "extract IOCs from this raw blob" step. Auto-detected at startup; no `.env` required for same-machine installs. See step 14 of the deployment guide.
-
-**2. Agent runtime replacement (air-gapped mode, new)** — replace the **entire Claude Agent runtime** with a local Ollama instance via four `.env` lines. The Claude Agent SDK is redirected at Ollama via `ANTHROPIC_BASE_URL`; Ollama 0.4+ speaks the Anthropic v1/messages API natively. No traffic to `api.anthropic.com`. Suitable for fully air-gapped or compliance-driven deployments.
+**Agent runtime replacement (air-gapped mode)** — replace the **entire Claude Agent runtime** with a local Ollama instance via four `.env` lines. The Claude Agent SDK is redirected at Ollama via `ANTHROPIC_BASE_URL`; Ollama 0.4+ speaks the Anthropic v1/messages API natively. No traffic to `api.anthropic.com`. Suitable for fully air-gapped or compliance-driven deployments.
 
 ```bash
 TALON_PROVIDER=ollama
@@ -400,70 +394,7 @@ The MCP works **without any keys** but rate-limits aggressively (NVD: 5 req/30s,
 
 > **Note:** Skip this step if you don't need CVE/IOC enrichment — Talon will start without the MCP and fall back to its existing `WebFetch`/`WebSearch` flow. NVD signup is free at [nvd.nist.gov/developers/request-an-api-key](https://nvd.nist.gov/developers/request-an-api-key).
 
-### 14. Configure local LLM analysis (optional)
-
-Talon can route raw SIEM event analysis through an open-source LLM instead of the Claude cloud model. Combined with the anonymizing proxy — which replaces PII with session tokens before any LLM call — this keeps sensitive data interpretation off Anthropic's API entirely.
-
-If no LLM is configured, the agent skips local analysis silently and continues the investigation without it.
-
-There are two ways to run the LLM:
-
----
-
-#### Option A — Local Ollama (on-premises, best privacy)
-
-Install [Ollama](https://ollama.com) on the same machine as Talon and pull a model:
-
-```bash
-ollama pull qwen2.5:7b    # recommended — strong analytical capability
-# or: ollama pull mistral:7b
-# or: ollama pull llama3.2:3b  (lighter, faster)
-```
-
-No `.env` is needed for same-machine installs — the agent container reaches Ollama automatically via `host.docker.internal:11434`. If Ollama is running on a **different host**, create the config file:
-
-```bash
-cp ollama/.env.example ollama/.env
-# Edit ollama/.env — set OLLAMA_HOST=http://<host>:11434
-```
-
-**Best for:** clients with an existing GPU server or workstation.
-
----
-
-#### Option B — RunPod cloud GPU (no hardware required)
-
-[RunPod](https://www.runpod.io) lets you run open-source models on cloud GPUs and pay only for what you use. Because Talon's anonymizing proxy has already replaced PII with tokens before the LLM call, what RunPod sees is desensitised data — not real usernames, hostnames, or internal IPs.
-
-**Recommended: RunPod Pod** — persistent GPU instance with no cold start. Stop the pod when not in use (you only pay for storage at ~$0.20/month while stopped).
-
-1. Create a RunPod account at [runpod.io](https://www.runpod.io)
-2. Deploy a pod using the **Ollama NVIDIA CUDA** template
-   - GPU: `RTX 3090` or `RTX 4090` recommended
-   - Expose port `11434` via HTTP proxy
-   - Your endpoint will be: `https://<pod-id>-11434.proxy.runpod.net`
-3. SSH into the pod and pull your chosen model:
-   ```bash
-   ollama pull qwen2.5:7b
-   ```
-4. Point Talon at the RunPod endpoint — note this goes in `ollama/.env`, **not** the root `.env`:
-   ```bash
-   echo 'OLLAMA_HOST=https://<pod-id>-11434.proxy.runpod.net' > ollama/.env
-   ```
-
-**Best for:** clients without GPU hardware who still want open-source model analysis.
-
-| | Local Ollama | RunPod Serverless | RunPod Persistent Pod |
-|---|---|---|---|
-| Hardware required | Yes (GPU) | No | No |
-| Running cost | $0 (sunk) | Pay per investigation | ~$0.20–0.44/hr |
-| Cold start | None | ~30–60s | None |
-| Privacy | Best (fully on-prem) | Good (PII already tokenized) | Good (PII already tokenized) |
-| Best for | Existing GPU infra | Most clients | High-volume SOCs |
-
----
-
-### 15. Set up MemPalace persistent memory
+### 14. Set up MemPalace persistent memory
 
 MemPalace gives the SOC agent long-term memory — past investigation outcomes, asset metadata, confirmed false positives, and IOC history are stored in a local ChromaDB + SQLite knowledge graph and retrieved automatically at the start of each investigation.
 
@@ -481,13 +412,13 @@ This creates the local venv and the `mempalace-data/` directory where the palace
 
 > **Note:** `mempalace-data/` is gitignored and persists across container restarts. The writable mount entry added in Step 6 is what allows the agent to write to it. Back up `mempalace-data/` alongside your other `.env` files.
 
-### 16. Build the container
+### 15. Build the container
 
 ```bash
 CONTAINER_RUNTIME=docker ./container/build.sh
 ```
 
-### 17. Start the service
+### 16. Start the service
 
 **macOS:**
 ```bash
@@ -553,7 +484,7 @@ systemctl --user enable --now talon
 loginctl enable-linger
 ```
 
-### 18. Verify
+### 17. Verify
 
 ```bash
 # /health is unauthenticated
@@ -573,12 +504,6 @@ curl -s -N -X POST http://localhost:3100/message \
   -H "Content-Type: application/json" \
   -H "x-api-key: $TALON_API_KEY" \
   -d '{"message": "Use the copilot MCP tool to list all customers.", "sender": "test"}'
-
-# Test Ollama (optional — only if installed)
-curl -s -N -X POST http://localhost:3100/message \
-  -H "Content-Type: application/json" \
-  -H "x-api-key: $TALON_API_KEY" \
-  -d '{"message": "List available Ollama models.", "sender": "test"}'
 ```
 
 ---
@@ -595,7 +520,6 @@ curl -s -N -X POST http://localhost:3100/message \
 | `velociraptor-mcp/api.config.yaml` | Velociraptor API client config — gitignored, copy from server |
 | `shuffle-mcp/.env` | Shuffle SOAR API credentials — gitignored, optional |
 | `cve-mcp/.env` | CVE MCP API keys (NVD, GitHub, VirusTotal, etc.) — gitignored, optional |
-| `ollama/.env` | Optional Ollama host override — gitignored, omit if using defaults |
 | `mempalace-data/` | MemPalace palace data (ChromaDB + SQLite) — gitignored, back up separately |
 | `.env` | `CLAUDE_CODE_OAUTH_TOKEN`, `WEBHOOK_URL`, `WEBHOOK_SECRET` — gitignored |
 | `groups/copilot/CLAUDE.md` | SOC agent identity, known assets, ongoing investigations |
@@ -632,7 +556,7 @@ To add a new alert type, create the corresponding `.txt` file — no code change
 | `src/task-scheduler.ts` | 15-minute scheduled alert sweep |
 | `src/container-runner.ts` | Spawns agent containers with mounts |
 | `groups/copilot/CLAUDE.md` | SOC agent investigation workflow |
-| `groups/copilot/.mcp.json` | MCP server registry (opensearch, mysql, copilot, wazuh, velociraptor, ollama) |
+| `groups/copilot/.mcp.json` | MCP server registry (opensearch, mysql, copilot, wazuh, velociraptor, mempalace, shuffle, cve) |
 | `siem/anon_proxy/anon_proxy.py` | Anonymizing MCP proxy |
 | `siem/anon_proxy/fields.yaml` | PII field definitions (git-pullable) |
 | `container/Dockerfile` | Agent container image |
@@ -666,7 +590,7 @@ If you find this project useful and want to support continued development, consi
 
 ## Based On
 
-Talon is a fork of [NanoClaw](https://github.com/qwibitai/nanoclaw), a minimal Claude Agent SDK harness where agents run in isolated Linux containers. The core orchestration engine, container runner, channel system, and IPC layer are NanoClaw. Everything in `groups/copilot/`, `siem/`, `mysql/`, `copilot-mcp/`, `wazuh-mcp/`, `velociraptor-mcp/`, `ollama/`, and `src/channels/http.ts` is purpose-built for the SOCfortress stack.
+Talon is a fork of [NanoClaw](https://github.com/qwibitai/nanoclaw), a minimal Claude Agent SDK harness where agents run in isolated Linux containers. The core orchestration engine, container runner, channel system, and IPC layer are NanoClaw. Everything in `groups/copilot/`, `siem/`, `mysql/`, `copilot-mcp/`, `wazuh-mcp/`, `velociraptor-mcp/`, and `src/channels/http.ts` is purpose-built for the SOCfortress stack.
 
 ---
 
