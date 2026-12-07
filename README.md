@@ -215,6 +215,8 @@ HTTP_API_KEY=your-secret-key-here
 # Optional: pin the Claude model when the provider is anthropic (read at every
 # container start; unset = the Agent SDK's default model).
 # TALON_ANTHROPIC_MODEL=claude-sonnet-5-5
+# Per lane, winning over the line above (lane name upper-cased, - becomes _):
+# TALON_ANTHROPIC_MODEL_COPILOT=claude-haiku-5-5
 EOF
 ```
 

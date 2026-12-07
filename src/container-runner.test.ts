@@ -117,6 +117,7 @@ import {
   runContainerAgent,
   ContainerOutput,
   settingsModel,
+  laneModelVar,
 } from './container-runner.js';
 import type { RegisteredGroup } from './types.js';
 
@@ -294,5 +295,17 @@ describe('settingsModel', () => {
         'claude-sonnet-5-5',
       ),
     ).toBe('llama3.2');
+  });
+});
+
+describe('laneModelVar', () => {
+  it('names the per-lane override variable', () => {
+    expect(laneModelVar('copilot')).toBe('TALON_ANTHROPIC_MODEL_COPILOT');
+    expect(laneModelVar('copilot-investigate')).toBe(
+      'TALON_ANTHROPIC_MODEL_COPILOT_INVESTIGATE',
+    );
+    expect(laneModelVar('copilot-u-1')).toBe(
+      'TALON_ANTHROPIC_MODEL_COPILOT_U_1',
+    );
   });
 });
