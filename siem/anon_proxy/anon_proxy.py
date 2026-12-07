@@ -382,6 +382,11 @@ class Anonymizer:
             return self._anonymize_string(key, value, depth)
         return self.anonymize_obj(value, key, depth)
 
+    def anonymize_structured(self, obj: Any, aggs: dict | None = None) -> Any:
+        """Anonymize a tool result's structuredContent (already-parsed JSON)."""
+        self._agg_fields = aggs or {}
+        return self.anonymize_obj(obj)
+
     def anonymize_content_blocks(self, content: list, aggs: dict | None = None) -> list:
         """Anonymize MCP tool-result content blocks (list of {type, text}).
 
@@ -519,6 +524,11 @@ class Proxy:
                 content = msg["result"].get("content")
                 if isinstance(content, list):
                     msg["result"]["content"] = self.anonymizer.anonymize_content_blocks(content, aggs)
+                # Tools that return a dict also send it raw as structuredContent, and
+                # clients may show the model that copy instead of the text one.
+                structured = msg["result"].get("structuredContent")
+                if structured is not None:
+                    msg["result"]["structuredContent"] = self.anonymizer.anonymize_structured(structured, aggs)
 
             self._write(msg)
 

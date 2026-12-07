@@ -257,3 +257,30 @@ def test_proxy_wires_request_aggs_to_the_response(mod, monkeypatch, capsys):
     written = capsys.readouterr().out
     assert "jdoe" not in written and "WIN-DC01" not in written
     assert proxy._pending_aggs == {}
+
+
+def test_structured_content_is_anonymized_like_the_text(mod, monkeypatch, capsys):
+    """FastMCP sends a dict result twice: as text and raw as structuredContent."""
+    import io
+
+    proxy = mod.Proxy()
+    req = {"jsonrpc": "2.0", "id": 8, "method": "tools/call",
+           "params": {"name": "search_documents", "arguments": AGG_REQUEST}}
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(req) + "\n"))
+    proxy._client_to_child(io.BytesIO())
+
+    result = dict(AGG_RESPONSE)
+    result["hits"] = {"total": {"value": 1}, "hits": [
+        {"_source": {"agent_name": "WIN-DC01", "data_win_eventdata_user": "jdoe", "rule_id": "92052"}}]}
+    resp = {"jsonrpc": "2.0", "id": 8, "result": {
+        "content": [{"type": "text", "text": json.dumps(result)}],
+        "structuredContent": result}}
+    proxy._child_to_client(io.BytesIO((json.dumps(resp) + "\n").encode()))
+
+    written = capsys.readouterr().out
+    assert "jdoe" not in written and "WIN-DC01" not in written
+    out = json.loads(written)["result"]
+    text = json.loads(out["content"][0]["text"])
+    # Both copies carry the same tokens; preserved fields stay in clear.
+    assert out["structuredContent"] == text
+    assert out["structuredContent"]["hits"]["hits"][0]["_source"]["rule_id"] == "92052"
