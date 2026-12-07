@@ -88,9 +88,12 @@ RUN python3 -m venv /opt/shuffle-mcp \
 # GitHub advisories. Native MCP tools replace what Talon previously did
 # via WebFetch/WebSearch scrapes — faster, structured, and cached.
 # Source: https://github.com/mukul975/cve-mcp-server
+# mcp<2: cve_mcp imports mcp.server.fastmcp, which mcp 2.x renamed; with 2.x
+# the server crashes on start and the agent just loses the cve tools.
 RUN python3 -m venv /opt/cve-mcp \
     && /opt/cve-mcp/bin/pip install --quiet \
-       "git+https://github.com/mukul975/cve-mcp-server.git"
+       "git+https://github.com/mukul975/cve-mcp-server.git" "mcp>=1.10,<2" \
+    && /opt/cve-mcp/bin/python -c "import cve_mcp.server"
 
 # Install mempalace + chromadb into a system venv (used by the MemPalace MCP wrapper)
 # chromadb is large — this layer is cached after the first build
