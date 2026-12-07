@@ -49,6 +49,11 @@ import { ContainerConfig, RegisteredGroup } from './types.js';
 const { ONECLI_API_KEY } = readEnvFile(['ONECLI_API_KEY']);
 const onecli = new OneCLI({ url: ONECLI_URL, apiKey: ONECLI_API_KEY });
 
+/** Per-lane model variable: lane "copilot-u-1" → TALON_ANTHROPIC_MODEL_COPILOT_U_1. */
+export function laneModelVar(laneKey: string): string {
+  return `TALON_ANTHROPIC_MODEL_${laneKey.toUpperCase().replace(/[^A-Z0-9]/g, '_')}`;
+}
+
 /** The `model` a group's settings.json should carry; undefined = no field. */
 export function settingsModel(
   config: Partial<ContainerConfig>,
@@ -231,9 +236,14 @@ function buildVolumeMounts(
   try {
     const raw = fs.readFileSync(settingsFile, 'utf-8');
     const parsed = JSON.parse(raw) as Record<string, unknown>;
-    // read per spawn, so changing the model in .env needs no restart
-    const { TALON_ANTHROPIC_MODEL } = readEnvFile(['TALON_ANTHROPIC_MODEL']);
-    const want = settingsModel(effectiveConfig, TALON_ANTHROPIC_MODEL);
+    // read per spawn, so changing the model in .env needs no restart;
+    // a lane's own variable (e.g. _COPILOT) wins over the global one
+    const laneVar = laneModelVar(sessionKeyFor(group));
+    const env = readEnvFile(['TALON_ANTHROPIC_MODEL', laneVar]);
+    const want = settingsModel(
+      effectiveConfig,
+      env[laneVar]?.trim() || env.TALON_ANTHROPIC_MODEL,
+    );
     let dirty = false;
     if (want !== undefined && parsed.model !== want) {
       parsed.model = want;
