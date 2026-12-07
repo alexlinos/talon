@@ -1,6 +1,6 @@
 # Post-investigation notification fan-out
 
-> **TNH fork note (2026-12-07):** the agent no longer calls the dispatch tool. CoPilot fires the
+> **Fork note (2026-12-07):** the agent no longer calls the dispatch tool. CoPilot fires the
 > routes itself when the AI report is saved; calling it again from Talon duplicated every email.
 > See `CLAUDE.md` step 6d. The reference below is kept for operator-requested re-sends.
 
