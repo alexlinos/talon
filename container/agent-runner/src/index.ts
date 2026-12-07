@@ -890,11 +890,8 @@ async function main(): Promise<void> {
     log('Running task script...');
     const scriptResult = await runScript(containerInput.script);
 
-    if (!scriptResult || !scriptResult.wakeAgent) {
-      const reason = scriptResult
-        ? 'wakeAgent=false'
-        : 'script error/no output';
-      log(`Script decided not to wake agent: ${reason}`);
+    if (scriptResult && !scriptResult.wakeAgent) {
+      log('Script decided not to wake agent: wakeAgent=false');
       writeOutput({
         status: 'success',
         result: null,
@@ -902,9 +899,14 @@ async function main(): Promise<void> {
       return;
     }
 
-    // Script says wake agent — enrich prompt with script data
-    log(`Script wakeAgent=true, enriching prompt with data`);
-    prompt = `[SCHEDULED TASK]\n\nScript output:\n${JSON.stringify(scriptResult.data, null, 2)}\n\nInstructions:\n${containerInput.prompt}`;
+    if (!scriptResult) {
+      // Fail open: a broken pre-check (error, timeout, no output) must not
+      // silently skip the task; a skipped alert digest is a monitoring gap.
+      log('Script error/no output: running the task without script data');
+    } else {
+      log(`Script wakeAgent=true, enriching prompt with data`);
+      prompt = `[SCHEDULED TASK]\n\nScript output:\n${JSON.stringify(scriptResult.data, null, 2)}\n\nInstructions:\n${containerInput.prompt}`;
+    }
   }
 
   // Query loop: run query → wait for IPC message → run new query → repeat
