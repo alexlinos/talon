@@ -21,9 +21,6 @@
     "velociraptor": {
       "command": "/workspace/extra/velociraptor-mcp/velociraptor-mcp.sh"
     },
-    "ollama": {
-      "command": "/workspace/extra/ollama/ollama-mcp.sh"
-    },
     "mempalace": {
       "command": "/workspace/extra/mempalace/mempalace-mcp.sh"
     },

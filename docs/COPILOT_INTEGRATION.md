@@ -464,12 +464,11 @@ groups/copilot/evals/<alert_id>-<job_id>.json
   "customer_code": "acme",
   "alert_name": "Suspicious PowerShell",
   "template_used": "sysmon_event_1.txt",
-  "selection_method": "ollama",
+  "selection_method": "rule",
   "template_override": null,
   "tools_called": [
-    "mcp__mysql__query",
+    "mcp__mysql__mysql_query",
     "mcp__opensearch_anon__get_document",
-    "mcp__ollama__ollama_generate",
     "mcp__velociraptor__GetAgentInfo",
     "mcp__velociraptor__CollectArtifactTool:Windows.System.Pslist"
   ],
@@ -477,7 +476,6 @@ groups/copilot/evals/<alert_id>-<job_id>.json
   "ioc_count": 4,
   "severity": "Suspicious",
   "duration_sec": 87,
-  "ollama_model": "qwen2.5:7b",
   "palace_lessons_recalled": 2
 }
 ```

@@ -160,13 +160,11 @@ export class HttpChannel implements Channel {
       - get_index(index_name) → field mapping (confirms field names and types)
       Use the mapping before writing any OpenSearch query.
 
-   d. DETECT ALERT TYPE from the raw event:
+   d. DETECT ALERT TYPE from the raw event, by rule (CLAUDE.md Step 2.5):
       - List available templates: ls /workspace/group/prompts/
-      - If Ollama is available, pass the template filenames + alert summary
-        (rule_description, rule_groups, data_win_system_eventID, agent_name)
-        and ask it to pick the best matching filename or return NULL
-      - Fallback if Ollama unavailable: match rule_groups values or
-        data_win_system_eventID against available filenames
+      - Sysmon event N → sysmon_event_<N>.txt; rule_groups containing
+        defender / autoruns / sigcheck → windows_defender.txt /
+        windows_autoruns.txt / windows_sigcheck.txt; otherwise no template
 
       NOTE: Graylog flattens all fields with underscores — use
       rule_groups, rule_description, data_win_system_eventID, agent_name.
@@ -174,10 +172,10 @@ export class HttpChannel implements Channel {
 
    e. LOAD TEMPLATE — Read /workspace/group/prompts/<filename>.
       If found, follow its steps substituting:
-        {{ alert }} → raw OpenSearch event JSON
+        {{ alert }} → the anonymized raw event
         {{ event_id }} → numeric event ID
         {{ pipeline | default('wazuh') }} → wazuh
-        {{ virustotal_results }} → VT results after threat intel
+        {{ virustotal_results }} → threat-intel results
       If no template, use the default steps below.
 
    f. DEFAULT INVESTIGATION (when no template matches):
@@ -185,25 +183,27 @@ export class HttpChannel implements Channel {
         domains (data_win_eventdata_queryName, data_win_eventdata_destinationHostname),
         hashes (data_win_eventdata_hashes), processes (data_win_eventdata_image,
         data_win_eventdata_parentImage), commands (data_win_eventdata_commandLine)
-      - For each external IP/domain: WebSearch "<value>" site:virustotal.com
-      - For each SHA256 hash: WebFetch https://www.virustotal.com/gui/file/<hash>
+      - Enrich each external IP, domain and hash with the mcp__cve__* tools
+        (CLAUDE.md Step 4); WebSearch/WebFetch only as fallback
       - Check rule_level, rule_description, rule_mitre_tactic
 
    g. WRITE BACK TO COPILOT — call in order:
-      1. UpdateAiAnalystJobTool(job_id=<id>, status="completed",
-           template_used=<alert_type or null>)
-      2. SubmitAiAnalystReportTool(
+      1. SubmitAiAnalystReportTool(
            job_id=<id>, alert_id=<id>, customer_code=<code>,
            severity_assessment=<Critical|High|Medium|Low|Informational>,
            summary=<1-2 sentence tl;dr>,
            report_markdown=<full markdown report>,
            recommended_actions=<action list>)
          → note the returned report_id
-      3. SubmitAiAnalystIocsTool(
-           report_id=<from step 2>, alert_id=<id>, customer_code=<code>,
+      2. SubmitAiAnalystIocsTool(
+           report_id=<from step 1>, alert_id=<id>, customer_code=<code>,
            iocs=[{ ioc_value, ioc_type, vt_verdict, vt_score, details }, ...])
          ioc_type: ip|domain|hash|process|url|user|command
-         vt_verdict: malicious|suspicious|clean|unknown
+         vt_verdict: malicious|suspicious|clean|unknown — malicious/clean only
+         with a real lookup result; vt_score only if a tool returned one;
+         otherwise unknown
+      3. UpdateAiAnalystJobTool(job_id=<id>, status="completed",
+           template_used=<template filename or null>)
 
    h. DO NOT SEND THE REPORT YOURSELF. CoPilot emails the verdict on its own
       when SubmitAiAnalystReportTool saves the report, through the notification
@@ -580,11 +580,6 @@ entire final reply <internal>done</internal>, or the report arrives twice.`,
             readonly: true,
           },
           {
-            hostPath: path.join(process.cwd(), 'ollama'),
-            containerPath: 'ollama',
-            readonly: true,
-          },
-          {
             hostPath: path.join(process.cwd(), 'mempalace'),
             containerPath: 'mempalace',
             readonly: true,
@@ -847,9 +842,7 @@ Steps:
 3. Follow Steps 2–6 from CLAUDE.md exactly (fetch raw event + index mapping, detect alert type, load template, extract IOCs, threat intel, SIEM correlation).
 ${stepOverrideInstruction}4. Write back to CoPilot — call these three tools in order. The four body fields on SubmitAiAnalystReportTool (severity_assessment, summary, report_markdown, recommended_actions) carry the entire human-readable investigation output; a call missing any of them persists a blank row that surfaces as an empty report in CoPilot. Pass all of them every time, even on trivial false positives.
 
-   a. mcp__copilot__UpdateAiAnalystJobTool(job_id="${jobId}", status="completed", template_used=<template key or null>)
-
-   b. mcp__copilot__SubmitAiAnalystReportTool — returns report_id:
+   a. mcp__copilot__SubmitAiAnalystReportTool — returns report_id:
         job_id="${jobId}"
         alert_id=${alert_id}
         customer_code="${customer_code}"
@@ -858,7 +851,9 @@ ${stepOverrideInstruction}4. Write back to CoPilot — call these three tools in
         report_markdown=<full structured markdown report>
         recommended_actions=<action list>
 
-   c. mcp__copilot__SubmitAiAnalystIocsTool(report_id=<from 4b>, alert_id=${alert_id}, customer_code="${customer_code}", iocs=[...])
+   b. mcp__copilot__SubmitAiAnalystIocsTool(report_id=<from 4a>, alert_id=${alert_id}, customer_code="${customer_code}", iocs=[...])
+
+   c. mcp__copilot__UpdateAiAnalystJobTool(job_id="${jobId}", status="completed", template_used=<template filename or null>). If a or b failed, use status="failed" with error_message instead.
 
 5. Write the eval JSON to /workspace/group/evals/${alert_id}-${jobId}.json as instructed in CLAUDE.md Step 6.
 6. Send the full investigation report via send_message.`;
