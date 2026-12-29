@@ -97,9 +97,11 @@ RUN python3 -m venv /opt/cve-mcp \
 
 # Install mempalace + chromadb into a system venv (used by the MemPalace MCP wrapper)
 # chromadb is large — this layer is cached after the first build
+# tokenizers<1: chromadb 0.6 calls Tokenizer.enable_truncation(), which 1.x
+# removed; with 1.x every mempalace search and add_drawer call fails.
 RUN python3 -m venv /opt/mempalace \
     && /opt/mempalace/bin/pip install --quiet \
-       "chromadb>=0.5.0,<0.7" "pyyaml>=6.0" mempalace
+       "chromadb>=0.5.0,<0.7" "pyyaml>=6.0" "tokenizers<1" mempalace
 
 # Set Chromium path for agent-browser
 ENV AGENT_BROWSER_EXECUTABLE_PATH=/usr/bin/chromium

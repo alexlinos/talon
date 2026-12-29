@@ -48,7 +48,9 @@ fi
 # ── Install dependencies ──────────────────────────────────────────────────────
 echo "Installing mempalace and chromadb (this may take a minute)..."
 "$VENV_DIR/bin/pip" install --quiet --upgrade pip
-"$VENV_DIR/bin/pip" install --quiet "chromadb>=0.5.0,<0.7" "pyyaml>=6.0" mempalace
+# tokenizers<1: chromadb 0.6 calls Tokenizer.enable_truncation(), which 1.x
+# removed; with 1.x every mempalace search and add_drawer call fails.
+"$VENV_DIR/bin/pip" install --quiet "chromadb>=0.5.0,<0.7" "pyyaml>=6.0" "tokenizers<1" mempalace
 echo "Dependencies installed  ✓"
 
 # ── Palace data directory ─────────────────────────────────────────────────────
